@@ -175,6 +175,10 @@ private fun ModelEditPage(
                 .joinToString(",") { it.wireValue }
         )
     }
+    // 自动模式下「自动识别支持的档位」固定为开启（行本身禁用，只做展示）。
+    LaunchedEffect(reasoningOverrideActive) {
+        if (!reasoningOverrideActive) reasoningAutoTiers = true
+    }
     val automaticVision = remember(model.id, modelId, model.attachment, model.inputModalities) {
         modelId.trim() == model.modelId && VisionChatModels.automaticSupport(model)
     }
@@ -363,6 +367,38 @@ private fun ModelEditPage(
                 }
                 item {
                 EtaSwitchRow(
+                    checked = reasoningAutoTiers,
+                    onCheckedChange = { reasoningAutoTiers = it },
+                    title = stringResource(R.string.provider_reasoning_auto_tiers),
+                    summary = stringResource(
+                        if (reasoningAutoTiers) R.string.provider_reasoning_auto_tiers_on
+                        else R.string.provider_reasoning_auto_tiers_off
+                    ),
+                    // 自动模式（未手动覆盖）下也显示该行，只是禁用——让入口位置稳定可预期。
+                    enabled = !busy && reasoningOverrideActive && reasoningEnabled,
+                )
+                }
+                if (reasoningOverrideActive && reasoningEnabled && !reasoningAutoTiers) {
+                    val chosen = selectedManualTiers().toSet()
+                    allReasoningEffortTiers.forEach { tier ->
+                        item(key = "reasoning-tier-" + tier.wireValue) {
+                            EtaSegmentedCheckboxRow(
+                                checked = tier in chosen,
+                                onCheckedChange = { checked ->
+                                    val next = if (checked) chosen + tier else chosen - tier
+                                    val finalSet = next.ifEmpty { setOf(tier) }
+                                    reasoningManualTiers = allReasoningEffortTiers
+                                        .filter { it in finalSet }
+                                        .joinToString(",") { it.wireValue }
+                                },
+                                title = stringResource(tier.labelRes),
+                                enabled = !busy,
+                            )
+                        }
+                    }
+                }
+                item {
+                EtaSwitchRow(
                     checked = visionEnabled,
                     onCheckedChange = { enabled ->
                         visionOverrideActive = true
@@ -393,39 +429,6 @@ private fun ModelEditPage(
                 )
             }
             if (reasoningOverrideActive) {
-                EtaSegmentedColumn(modifier = Modifier.fillMaxWidth()) {
-                    item {
-                        EtaSwitchRow(
-                            checked = reasoningAutoTiers,
-                            onCheckedChange = { reasoningAutoTiers = it },
-                            title = stringResource(R.string.provider_reasoning_auto_tiers),
-                            summary = stringResource(
-                                if (reasoningAutoTiers) R.string.provider_reasoning_auto_tiers_on
-                                else R.string.provider_reasoning_auto_tiers_off
-                            ),
-                            enabled = !busy && reasoningEnabled,
-                        )
-                    }
-                    if (!reasoningAutoTiers && reasoningEnabled) {
-                        val chosen = selectedManualTiers().toSet()
-                        allReasoningEffortTiers.forEach { tier ->
-                            item(key = "reasoning-tier-" + tier.wireValue) {
-                                EtaSegmentedCheckboxRow(
-                                    checked = tier in chosen,
-                                    onCheckedChange = { checked ->
-                                        val next = if (checked) chosen + tier else chosen - tier
-                                        val finalSet = next.ifEmpty { setOf(tier) }
-                                        reasoningManualTiers = allReasoningEffortTiers
-                                            .filter { it in finalSet }
-                                            .joinToString(",") { it.wireValue }
-                                    },
-                                    title = stringResource(tier.labelRes),
-                                    enabled = !busy,
-                                )
-                            }
-                        }
-                    }
-                }
                 ProviderPrimaryAction(
                     text = stringResource(R.string.ui_restore_automatic_8d4e1e),
                     onClick = {
