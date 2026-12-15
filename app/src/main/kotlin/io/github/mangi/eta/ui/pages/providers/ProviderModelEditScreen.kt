@@ -220,14 +220,16 @@ private fun ModelEditPage(
         attachment = model.attachment.takeIf { modelId.trim() == model.modelId },
         inputModalities = if (modelId.trim() == model.modelId) model.inputModalities else listOf(Model.TEXT_MODALITY),
         reasoningOverride = reasoningEnabled.takeIf { reasoningOverrideActive },
-        reasoningCapabilitiesOverride = if (reasoningOverrideActive && reasoningEnabled) {
+        // 自动识别 = 不写能力覆盖表，交给 ReasoningCapabilityResolver 按
+        // 模型/供应商声明 → 官方目录 → 全档位 的顺序解析；只有手动勾选才落 override。
+        reasoningCapabilitiesOverride = if (reasoningOverrideActive && reasoningEnabled && !reasoningAutoTiers) {
+            val manualTiers = selectedManualTiers()
             (model.effectiveReasoningCapabilities ?: suggestedReasoning).copy(
-                supportedEfforts = if (reasoningAutoTiers) allReasoningEffortTiers else selectedManualTiers(),
+                supportedEfforts = manualTiers,
                 defaultEffort = model.effectiveReasoningCapabilities
                     ?.defaultEffort
-                    ?.takeIf { it != ReasoningEffort.OFF }
-                    ?.takeIf { it in (if (reasoningAutoTiers) allReasoningEffortTiers else selectedManualTiers()) }
-                    ?: selectedManualTiers().minByOrNull { it.rank }
+                    ?.takeIf { it != ReasoningEffort.OFF && it in manualTiers }
+                    ?: manualTiers.minByOrNull { it.rank }
                     ?: suggestedReasoning.defaultEffort
                     ?: ReasoningEffort.MEDIUM,
                 defaultEnabled = true,

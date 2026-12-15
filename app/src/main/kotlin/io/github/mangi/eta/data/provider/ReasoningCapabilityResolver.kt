@@ -38,6 +38,16 @@ internal object ReasoningCapabilityResolver {
                     defaultEffort = override.defaultEffort ?: ReasoningEffort.MEDIUM,
                 )
             }
+            // 「手动打开支持推理」不等于「丢掉模型声明的档位表」：
+            // 没有手写覆盖表时，先把模型声明/供应商声明用上，再退到目录与全档位。
+            val declared = model.reasoningCapabilities
+            if (declared != null && (hasUsableEffortTiers(declared) || isToggleOnly(declared) || declared.mandatory)) {
+                return declared.copy(
+                    canDisable = declared.canDisable || !declared.mandatory,
+                    defaultEnabled = true,
+                    defaultEffort = declared.defaultEffort ?: ReasoningEffort.MEDIUM,
+                )
+            }
             return catalogByModelId(model.modelId) ?: allReasoningCapabilities()
         }
 
