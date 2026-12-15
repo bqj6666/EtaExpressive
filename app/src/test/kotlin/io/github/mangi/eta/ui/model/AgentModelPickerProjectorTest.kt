@@ -49,6 +49,41 @@ class AgentModelPickerProjectorTest {
         assertNull(result.selectedModel)
     }
 
+    @Test fun chatPickerKeepsGenerationModelsButHidesModelsWithoutAnyScene() {
+        // 供应商目录是远端全量，聊天选择器只保留对话 / 生图 / 生视频；ASR、embedding 不出现。
+        val providers = listOf(
+            provider(
+                id = "mixed",
+                models = listOf(
+                    model(id = "qwen3.7-plus"),
+                    model(id = "qwen-image-2.0-pro"),
+                    model(id = "wanx2.1-t2v-turbo"),
+                    model(id = "text-embedding-v4"),
+                    model(id = "whisper-1"),
+                ),
+            ),
+        )
+        val result = AgentModelPickerProjector.project(providers, "mixed", "qwen3.7-plus")
+        assertEquals(
+            listOf("qwen3.7-plus", "qwen-image-2.0-pro", "wanx2.1-t2v-turbo"),
+            result.providerGroups.single().models.map { it.modelId },
+        )
+    }
+
+    @Test fun chatPickerHidesSpeechSynthesisUnlessRequested() {
+        val providers = listOf(
+            provider(id = "mixed", models = listOf(model(id = "gpt-5"), model(id = "qwen-tts-2026-05-20"))),
+        )
+        val chat = AgentModelPickerProjector.project(providers, "mixed", "gpt-5")
+        assertEquals(listOf("gpt-5"), chat.providerGroups.single().models.map { it.modelId })
+
+        val withSpeech = AgentModelPickerProjector.project(providers, "mixed", "gpt-5", includeSpeechModels = true)
+        assertEquals(
+            listOf("gpt-5", "qwen-tts-2026-05-20"),
+            withSpeech.providerGroups.single().models.map { it.modelId },
+        )
+    }
+
     @Test fun unavailableProviderNeverFallsBackToAnotherProviderWithTheSameModelId() {
         val result = AgentModelPickerProjector.project(listOf(provider(id = "other", models = listOf(model(id = "same")))), "deleted", "same")
         assertNull(result.selectedModel)
@@ -138,6 +173,59 @@ class AgentModelPickerProjectorTest {
         assertEquals(listOf("configured"), result.providerGroups.map { it.providerId })
         assertEquals(selected.id, result.selectedModel?.id)
         assertEquals("missing-key", result.selectedModel?.providerId)
+    }
+
+    @Test
+    fun project_includesKeylessIndexTranslateOnlyWhenRequested() {
+        val keyless = CustomProviderSetting(
+            id = "index-translate",
+            name = "Index-Translate",
+            baseUrl = "https://index-translate.bilibili.com/v1",
+            sourceType = ProviderSourceTypes.CUSTOM,
+            apiKey = "",
+            models = listOf(model(id = "Index-Translate-9B")),
+        )
+
+        val hidden = AgentModelPickerProjector.project(
+            providers = listOf(keyless),
+            selectedProviderId = "index-translate",
+            selectedModelId = "Index-Translate-9B",
+        )
+        assertTrue(hidden.providerGroups.isEmpty())
+
+        val shown = AgentModelPickerProjector.project(
+            providers = listOf(keyless),
+            selectedProviderId = "index-translate",
+            selectedModelId = "Index-Translate-9B",
+            includeKeylessSources = true,
+        )
+        assertEquals(listOf("index-translate"), shown.providerGroups.map { it.providerId })
+        assertEquals("Index-Translate-9B", shown.selectedModel?.modelId)
+    }
+
+    @Test
+    fun translationImageReaderKeepsIndexTranslateWhenVisionMetadataIsFalse() {
+        fun option(
+            modelId: String,
+            sourceType: String = ProviderSourceTypes.CUSTOM,
+            supportsVision: Boolean = false,
+        ) = AgentModelOptionUi(
+            id = modelId,
+            providerId = "provider",
+            providerName = "Provider",
+            providerSourceType = sourceType,
+            modelId = modelId,
+            displayName = modelId,
+            contextWindow = null,
+            supportsVision = supportsVision,
+        )
+
+        assertTrue(option("Index-Translate-9B", ProviderSourceTypes.INDEX_TRANSLATE).supportsTranslationImageRecognition)
+        assertTrue(option("Index-Translate-9B").supportsTranslationImageRecognition)
+        assertTrue(option("index_translate-2b").supportsTranslationImageRecognition)
+        assertTrue(option("IndexTranslate-2B").supportsTranslationImageRecognition)
+        assertTrue(option("gpt-4o", supportsVision = true).supportsTranslationImageRecognition)
+        assertFalse(option("deepseek-chat").supportsTranslationImageRecognition)
     }
 
     @Test

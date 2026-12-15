@@ -42,6 +42,7 @@ internal class AgentStructuredDeviceTools(
     private val root: BoundedRootCommandExecutor,
     private val rootAvailable: () -> Boolean = { RootAccess.isGranted },
     private val colorOs: () -> Boolean = { AgentToolCapabilities.isColorOsDevice() },
+    private val canWriteSettings: () -> Boolean = { Settings.System.canWrite(context) },
 ) {
     private val personalDataTools = AgentPersonalDataTools(context, root, rootAvailable)
     private val colorOsMemoryTools = AgentColorOsMemoryTools(context, root)
@@ -471,8 +472,9 @@ internal class AgentStructuredDeviceTools(
         val namespace = args.getString("namespace").lowercase(Locale.ROOT)
         val key = args.getString("key")
         val value = args.getString("value")
+        val before = readSettingValue(namespace, key)
         // 免 Root：持有「修改系统设置」权限时直接写 Settings；失败（键被系统独占/静默拒绝）再回读判定。
-        val wrote = if (Settings.System.canWrite(context)) {
+        val wrote = if (canWriteSettings()) {
             try {
                 when (namespace) {
                     "system" -> Settings.System.putString(context.contentResolver, key, value)
@@ -493,9 +495,20 @@ internal class AgentStructuredDeviceTools(
                 "settings --user current put ${shellQuote(namespace)} ${shellQuote(key)} " +
                     shellQuote(value),
             )
+            val after = readSettingValue(namespace, key)
+            val verified = settingValueMatches(after, value)
+            auditRotationSetting(namespace, key, value, before, after, result.ok && verified, "root")
+            if (result.ok && !verified) {
+                return error(
+                    "SETTING_NOT_APPLIED",
+                    "写入后回读不一致（期望「$value」，实际「${after ?: "空"}」）；" +
+                        "该键可能只允许系统进程修改。请勿重复调用",
+                )
+            }
             return rootMutationResult("set_setting", result)
         }
         if (!wrote) {
+            auditRotationSetting(namespace, key, value, before, before, false, "none")
             return error(
                 "WRITE_SETTINGS_REQUIRED",
                 "修改系统设置需要「修改系统设置」权限：请在 设置 → 应用 → Eta → 修改系统设置 中授予，" +
@@ -504,24 +517,51 @@ internal class AgentStructuredDeviceTools(
         }
         // 回读校验：数值型设置允许格式差异（"1" 与 "1.0"）。
         val readBack = readSettingValue(namespace, key)
-        val verified = readBack == value ||
-            (
-                readBack?.toDoubleOrNull() != null && value.toDoubleOrNull() != null &&
-                    readBack.toDouble() == value.toDouble()
-                )
+        val verified = settingValueMatches(readBack, value)
         if (!verified) {
+            auditRotationSetting(namespace, key, value, before, readBack, false, "public_api")
             return error(
                 "SETTING_NOT_APPLIED",
                 "写入后回读不一致（期望「$value」，实际「${readBack ?: "空"}」）；" +
                     "该键可能只允许系统进程修改。请勿重复调用",
             )
         }
+        auditRotationSetting(namespace, key, value, before, readBack, true, "public_api")
         return ok("set_setting")
             .put("namespace", namespace)
             .put("key", key)
             .put("value", value)
             .put("method", "public_api")
             .toString()
+    }
+
+    private fun settingValueMatches(actual: String?, expected: String): Boolean =
+        actual == expected || (
+            actual?.toDoubleOrNull() != null && expected.toDoubleOrNull() != null &&
+                actual.toDouble() == expected.toDouble()
+            )
+
+    private fun auditRotationSetting(
+        namespace: String,
+        key: String,
+        expected: String,
+        before: String?,
+        after: String?,
+        ok: Boolean,
+        method: String,
+    ) {
+        if (namespace != "system" || key !in ROTATION_SETTING_KEYS) return
+        fun auditValue(value: String?): String = value
+            ?.replace('\n', ' ')
+            ?.replace('\r', ' ')
+            ?.trim()
+            ?.take(80)
+            ?: "null"
+        logger.info(
+            "Agent device action=set_setting outcome=${if (ok) "succeeded" else "failed"} " +
+                "key=$key before=${auditValue(before)} after=${auditValue(after)} " +
+                "expected=${auditValue(expected)} ok=$ok method=$method"
+        )
     }
 
     private fun readSettingValue(namespace: String, key: String): String? = try {
@@ -1006,6 +1046,7 @@ internal class AgentStructuredDeviceTools(
     }
 
     private companion object {
+        val ROTATION_SETTING_KEYS = setOf("accelerometer_rotation", "user_rotation")
         val ORDER_KEYWORDS = listOf(
             "订单", "外卖", "取餐", "配送", "骑手", "送达", "商家", "快递", "车票", "机票",
             "酒店", "电影票",

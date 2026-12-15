@@ -2,6 +2,7 @@ package io.github.mangi.eta.agent.tool
 
 import io.github.mangi.eta.agent.model.AgentDispatchToolCatalog
 import io.github.mangi.eta.agent.model.AgentToolSearchCatalog
+import io.github.mangi.eta.agent.model.AgentTranslateToolCatalog
 
 import io.github.mangi.eta.agent.model.AgentToolGroupCatalog
 import org.json.JSONArray
@@ -32,6 +33,8 @@ internal object AgentToolRequirements {
             RootRequirement.NONE,
             "ask_user",
             "get_current_context", "search_apps", "launch_app", "present_to_user", "keep_virtual_result", "open_uri", "browser_use", "text_to_speech",
+            // 对话内翻译：只发一次辅助模型请求，不触达设备，无 Root/无障碍需求。
+            AgentTranslateToolCatalog.NAME,
             "web_search", "fetch_url",
             "observe_screen", "view_entry_screenshot", "tap", "tap_area", "tap_element", "long_press",
             "long_press_element", "swipe", "scroll", "scroll_element", "type_text", "input_text",
@@ -55,6 +58,8 @@ internal object AgentToolRequirements {
             "semantic_search_media",
             // 取餐码读写自己的 SQLite 库，不触达设备，无 Root 需求。
             "pickup_code",
+            // 取码规则同样只读写 Eta 自有规则文件，不触达设备。
+            "pickup_rule",
         )
         // 调度台专用工具：只做会话查询与任务派发，不触达设备。名字与目录保持单一出处，
         // 漏登记会在目录投影时抛 IllegalArgumentException，导致调度台 run 在首次请求前就失败。

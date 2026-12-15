@@ -105,10 +105,12 @@ internal val SettingsDetailFirstRoute: AppRoute = AppRoute.ModelProviders
 private val settingsDetailAnchorKeys: Map<KClass<out AppRoute>, String> = mapOf(
     AppRoute.ModelProviders::class to SettingsKeys.MODEL_PROVIDER,
     AppRoute.MobileActionsSettings::class to SettingsKeys.MOBILE_ACTIONS,
+    AppRoute.TraditionalOcrSettings::class to SettingsKeys.TRADITIONAL_OCR,
     AppRoute.ContextCompression::class to SettingsKeys.CONTEXT_COMPRESSION,
     AppRoute.DecisionModel::class to SettingsKeys.DECISION_MODEL,
     AppRoute.AuxiliaryVision::class to SettingsKeys.AUXILIARY_VISION,
     AppRoute.TitleModel::class to SettingsKeys.TITLE_MODEL,
+    AppRoute.TranslateModel::class to SettingsKeys.TRANSLATE_MODEL,
     AppRoute.ErrorReconnectSettings::class to SettingsKeys.ERROR_RECONNECT,
     AppRoute.WebToolsSettings::class to SettingsKeys.WEB_TOOLS_SETTINGS,
     AppRoute.MijiaSettings::class to SettingsKeys.MIJIA_SETTINGS,

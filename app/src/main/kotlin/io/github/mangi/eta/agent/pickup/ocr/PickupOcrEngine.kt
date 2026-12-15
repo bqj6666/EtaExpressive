@@ -14,6 +14,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.Log
 import com.paddle.ocr.EngineConfig
+import io.github.mangi.eta.BuildConfig
 import com.paddle.ocr.PaddleOCR
 import com.paddle.ocr.PaddleOCRConfig
 import com.paddle.ocr.model.OCRRunResult
@@ -39,6 +40,10 @@ import kotlin.math.floor
  * Eta 移植版只跑 CPU：det/rec 模型都在 assets（[DET_MODEL_ASSET]/[REC_MODEL_ASSET]），
  * 首次识别时惰性初始化，60 秒无请求自动释放 ORT 会话；再次识别会重新加载模型
  * （冷加载百毫秒级，取餐码是低频场景，省内存优先）。
+ *
+ * 类名与包位置沿用取码移植时的命名，但引擎本身是应用级传统 OCR：
+ * 取码、唤醒识屏之外，图片翻译转写与屏幕内容整理也通过
+ * [io.github.mangi.eta.agent.ocr.TraditionalOcrTextRecognizer] 复用本引擎。
  *
  * 并发口径与原版一致：[recognitionMutex] 串行化识别、[initializationMutex] 串行化初始化
  * 与释放；持 recognitionMutex 时必须用 Locked 版本释放，Mutex 不可重入。
@@ -174,7 +179,16 @@ class PickupOcrEngine private constructor(private val context: Context) {
 
     fun init(): Boolean = runBlocking { initAsync() }
 
-    suspend fun recognizeAsync(bitmap: android.graphics.Bitmap): RecognizeResult? {
+    /**
+     * 识别一张位图。
+     *
+     * [minConfidence] 是业务层的置信度闸门：取码 / 唤醒排序用默认 0.90，
+     * 翻译转写与屏幕整理由共享识别入口传入更低的 0.60，尽量保留可读文字。
+     */
+    suspend fun recognizeAsync(
+        bitmap: android.graphics.Bitmap,
+        minConfidence: Float = OCR_MIN_CONFIDENCE,
+    ): RecognizeResult? {
         cancelIdleRelease()
         return recognitionMutex.withLock {
             try {
@@ -183,7 +197,7 @@ class PickupOcrEngine private constructor(private val context: Context) {
                 val result = currentOcr.recognize(bitmap)
                 lastInferenceTimeMs = result.totalTimeMs
                 logRawResults(result)
-                parseResult(result, bitmap.width, bitmap.height)
+                parseResult(result, bitmap.width, bitmap.height, minConfidence)
             } catch (error: Throwable) {
                 lastError = describe(error)
                 Log.e(TAG, "PP-OCRv6 Tiny 识别失败: ${error.message}", error)
@@ -199,6 +213,12 @@ class PickupOcrEngine private constructor(private val context: Context) {
     }
 
     private fun logRawResults(result: OCRRunResult) {
+        // 整屏 OCR 原文可能包含验证码、聊天内容与账号信息，只在 debug 构建输出正文；
+        // 发布版仅记录行数，避免 logcat / bugreport 泄露屏幕内容。
+        if (!BuildConfig.DEBUG) {
+            Log.d(RAW_LOG_TAG, "PP-OCRv6 原始识别结果，共 ${result.results.size} 行（正文仅 debug 构建输出）")
+            return
+        }
         Log.d(RAW_LOG_TAG, "PP-OCRv6 原始识别结果，共 ${result.results.size} 行")
         result.results.forEach { line ->
             val accuracy = String.format(
@@ -210,7 +230,12 @@ class PickupOcrEngine private constructor(private val context: Context) {
         }
     }
 
-    private fun parseResult(result: OCRRunResult, imageWidth: Int, imageHeight: Int): RecognizeResult {
+    private fun parseResult(
+        result: OCRRunResult,
+        imageWidth: Int,
+        imageHeight: Int,
+        minConfidence: Float,
+    ): RecognizeResult {
         val diagnosticResult = DiagnosticResult(
             textBlocks = result.results.mapIndexed { index, line ->
                 DiagnosticTextBlock(
@@ -242,7 +267,7 @@ class PickupOcrEngine private constructor(private val context: Context) {
                 )
             }
             .toList()
-        val lines = OcrReadingOrder.groupIntoLines(regions)
+        val lines = OcrReadingOrder.groupIntoLines(regions, minConfidence)
         val blocks = lines.flatten().map { region ->
             TextBlock(
                 text = region.text,

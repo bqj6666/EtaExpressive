@@ -20,6 +20,7 @@ import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ProviderTypes
 import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.provider.BuiltinProviders
+import io.github.mangi.eta.data.model.ProviderSourceTypes
 import io.github.mangi.eta.data.provider.ProviderSourceRegistry
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -37,12 +38,7 @@ internal object AgentModelClient {
             runCatching {
                 json.decodeFromString<ModelConfig>(runtimeJson)
             }.getOrNull()?.let { runtime ->
-                val thinkingAllowed = Prefs.isEnabled(Prefs.Keys.AGENT_THINKING_ENABLED)
-                val effort = if (thinkingAllowed) {
-                    runtime.effectiveReasoningEffort
-                } else {
-                    ReasoningEffort.OFF
-                }
+                val effort = runtime.effectiveReasoningEffort
                 return runtime.copy(
                     terminalTools = Prefs.isEnabled(Prefs.Keys.AGENT_TERMINAL_TOOLS),
                     browserTools = Prefs.isEnabled(Prefs.Keys.AGENT_BROWSER_TOOLS),
@@ -53,6 +49,11 @@ internal object AgentModelClient {
                     reasoningEffort = effort,
                 )
             }
+        }
+        val defaultEffort = if (Prefs.isEnabled(Prefs.Keys.AGENT_THINKING_ENABLED)) {
+            Prefs.defaultReasoningEffort()
+        } else {
+            ReasoningEffort.OFF
         }
         return ModelConfig(
             providerId = "builtin-openai",
@@ -73,10 +74,8 @@ internal object AgentModelClient {
             screenTools = Prefs.isEnabled(Prefs.Keys.AGENT_SCREEN_TOOLS),
             deviceTools = Prefs.isEnabled(Prefs.Keys.AGENT_DEVICE_TOOLS),
             personalTools = Prefs.isEnabled(Prefs.Keys.AGENT_PERSONAL_TOOLS),
-            thinkingEnabled = Prefs.isEnabled(Prefs.Keys.AGENT_THINKING_ENABLED),
-            reasoningEffort = ReasoningEffort.fromLegacy(
-                Prefs.isEnabled(Prefs.Keys.AGENT_THINKING_ENABLED)
-            ),
+            thinkingEnabled = defaultEffort.enablesReasoning,
+            reasoningEffort = defaultEffort,
         )
     }
 
@@ -122,12 +121,7 @@ internal object AgentModelClient {
          */
         toolLoadingFullCatalog: Boolean = false,
         /**
-         * 是否下发 tools_search（渐进加载按工具档）。按组档为 false：模型只能经
-         * tools_use_group 整组打开；off 档下本参数无意义（目录已全量）。
-         */
-        toolLoadingSearchEnabled: Boolean = true,
-        /**
-         * 缓存优先转发（search/group 档）：延迟组工具不进 `tools`，改用固定入口
+         * 缓存优先转发（渐进档）：延迟组工具不进 `tools`，改用固定入口
          * [AgentToolGroupCatalog.CALL] 转发，工具说明作为组加载回执进入历史尾部；
          * 同时启用会话级原生组集合（见 [resolveNativeGroups]）。off 档传 false，
          * 与 [toolLoadingFullCatalog]、预设运行互斥（调用方按会话锁定后传入）。
@@ -256,11 +250,8 @@ internal object AgentModelClient {
         val mcpGroups = mcpProjection?.deferredGroups().orEmpty()
         // 跨 run 恢复的三个来源：历史工具名反推（静态组 + MCP server 组）、
         // 压缩边界标记（工具调用被压缩掉时的兜底）、决策模型预开。
-        fun historyOpenedGroups(): Set<String> {
-            val historyNames = historyToolNames(outboundHistory)
-            return AgentToolGroups.deferredGroupsOf(historyNames, mcpGroups) +
-                mcpProjection?.openedGroupIdsFrom(historyNames).orEmpty() +
-                AgentToolGroups.openedGroupsFromMarkers(outboundHistory.map { it.content }) +
+        fun historyOpenedGroups(): Set<String> =
+            openedGroupsFromHistory(outboundHistory, mcpProjection) +
                 // 决策预开：control 下 allowed 全集、advise 下只预开 selected∪sticky∪历史保护。
                 decision?.openedGroups.orEmpty() +
                 // off 模式（发送完整工具目录）：所有延迟组视为已打开，决策枚举随之失效。
@@ -270,7 +261,6 @@ internal object AgentModelClient {
                 } else {
                     emptySet()
                 }
-        }
         // 缓存优先转发：与会话锁定互斥——off 档已下发完整目录，预设运行自己管工具集。
         val suffixMode = toolLoadingSuffixMode && !toolLoadingFullCatalog && presetToolNames == null
         // control 成功/fail-closed 时限制 tools_use_group 的枚举；null 表示不接管。
@@ -371,7 +361,6 @@ internal object AgentModelClient {
                 // 动态延迟组（MCP server）与搜索语料出口：见 AgentToolCatalog.build。
                 dynamicGroups = mcpProjection?.deferredGroups().orEmpty(),
                 searchIndex = searchIndex,
-                toolSearchEnabled = toolLoadingSearchEnabled,
                 // 预设运行：豁免延迟折叠并跳过 tools_search / tools_use_group。
                 presetToolNames = preset,
                 // 缓存优先档：只有会话级原生组的工具进目录，其余改由 tool_call 转发。
@@ -389,6 +378,11 @@ internal object AgentModelClient {
             // 打开 server 因此不再改写前缀——这是转发路径最后一个机制性抖动源。
             if (mcpProjection != null && !suffixMode) {
                 mcpProjection.appendTools(tools, openedToolGroups)
+            }
+            // 缓存优先档下延迟组不进 tools；server 级/工具级 alwaysLoad 仍要有原生 schema，
+            // 否则“常驻”只停留在 MCP 快照里，模型看不到。
+            if (mcpProjection != null && suffixMode) {
+                mcpProjection.appendAlwaysTools(tools)
             }
             // 自进化配方工具放在最后：模型读完内置工具后，额外看到自己写的工具。
             // 缓存优先档例外：配方 schema 也不进 tools——模型每新建/停用一份配方都会改写前缀，
@@ -447,6 +441,8 @@ internal object AgentModelClient {
                 initialOpenedGroups
             },
             groupCallsViaToolCall = suffixMode,
+            // 组索引文案必须与目录一致：预设运行与 off 档不下发 tools_search，提示里也不能点名它。
+            toolSearchEnabled = !toolLoadingFullCatalog && effectivePresetTools == null,
             delegationResultRuleInPrefix = delegationResultRuleInPrefix.get(),
             // 提示点名的工具必须真的在目录里：缺席的工具连名字都不出现在提示里。
             callableTools = AgentToolCatalog.toolNames(tools),
@@ -589,6 +585,8 @@ internal object AgentModelClient {
                             // 缓存优先档按会话级原生组渲染 system：任何组开/关都不改文本。
                             openedToolGroups = if (suffixMode) nativeGroups.orEmpty() else nextOpenedGroups,
                             groupCallsViaToolCall = suffixMode,
+                            // 与目录同源：预设运行/off 档没有 tools_search，索引就不宣传它。
+                            toolSearchEnabled = !toolLoadingFullCatalog && effectivePresetTools == null,
                             // 结果解读规则是否常驻前缀：本 run 首次派发走回执，续跑/压缩后才置位。
                             delegationResultRuleInPrefix = delegationResultRuleInPrefix.get(),
                             // 每轮重新捕获：用户可能在两轮之间改了开关。
@@ -692,15 +690,65 @@ internal object AgentModelClient {
                 val name = function.optString("name").takeIf { it.isNotBlank() } ?: continue
                 // 缓存优先档的历史里，真实工具名在 tool_call 的参数里；只取外层名会让
                 // 「本会话已经用过的组」读不出来，原生集合就永远长不大。
+                // 参数被脱敏成占位时解析不出内层名，由 openedGroupsFromToolReceipts 兜底。
                 add(AgentSensitiveToolPolicy.resolveName(name, function.optString("arguments")))
             }
+        }
+    }
+
+    /**
+     * 从历史恢复「目录侧应视为已打开」的延迟组。
+     *
+     * Runtime 在创建执行器时也要用同一份结果做种子：只让目录看到组、执行侧的
+     * [io.github.mangi.eta.agent.tool.AgentLocalTools] 仍报 `TOOL_GROUP_NOT_LOADED`，
+     * 模型会以为恢复失败又重开一轮。调用方还需自行并上 decision / 全量目录等
+     * 本轮运行态的组。
+     */
+    internal fun openedGroupsFromHistory(
+        history: List<ConversationMessage>,
+        mcpProjection: McpToolProjection?,
+    ): Set<String> {
+        val mcpGroups = mcpProjection?.deferredGroups().orEmpty()
+        val historyNames = historyToolNames(history)
+        val knownGroups = AgentToolGroups.allIds + mcpGroups.map { it.id }
+        return AgentToolGroups.deferredGroupsOf(historyNames, mcpGroups) +
+            mcpProjection?.openedGroupIdsFrom(historyNames).orEmpty() +
+            // 工具名反推对 `tool_call` 壳无能为力：壳名在历史里保留，真实工具名却在
+            // 已脱敏的 arguments 里。组加载/参数读取回执本身带 `group` 且不脱敏，
+            // 直接扫回执可以补上这条跨 run 恢复链。
+            openedGroupsFromToolReceipts(history, knownGroups) +
+            AgentToolGroups.openedGroupsFromMarkers(history.map { it.content })
+    }
+
+    /**
+     * 从工具回执里恢复已打开的延迟组。
+     *
+     * `tools_use_group` 的组加载与参数读取回执都带 `group`，且该工具不在敏感清单里，
+     * 会原样进入持久会话。这条路径不依赖 assistant 调用名，所以即使真实工具名藏在
+     * `tool_call` 的脱敏参数里，跨 run 也能把组恢复出来。
+     *
+     * 只收 [knownGroups] 内的 id：历史里可能出现已删除的服务器或旧组名，不能把它们
+     * 当成可打开状态塞进本轮目录。
+     */
+    private fun openedGroupsFromToolReceipts(
+        history: List<ConversationMessage>,
+        knownGroups: Set<String>,
+    ): Set<String> = buildSet {
+        history.forEach { message ->
+            if (message.role != "tool" || message.content.isBlank()) return@forEach
+            val payload = runCatching { JSONObject(message.content) }.getOrNull() ?: return@forEach
+            if (!payload.optBoolean("ok")) return@forEach
+            val group = payload.optString("group").trim()
+            if (group.isNotEmpty() && group in knownGroups) add(group)
         }
     }
 
     private fun ModelConfig.validate() {
         require(baseUrl.isNotBlank()) { "请先配置 API 地址" }
         when {
-            authMode == ProviderAuthModes.API_KEY -> require(apiKey.isNotBlank()) { "请先配置 API Key" }
+            // Index-Translate 公共端点无需 API Key：带 Bearer 也能用，但不该被本地校验拦下。
+            authMode == ProviderAuthModes.API_KEY && !isIndexTranslateSource ->
+                require(apiKey.isNotBlank()) { "请先配置 API Key" }
             ProviderAuthModes.isOAuth(authMode) -> {
                 require(providerId.isNotBlank()) { "账号登录缺少服务商标识，请重新选择服务商" }
                 require(apiKey.isEmpty()) { "账号登录配置不能包含 API Key" }
@@ -789,6 +837,29 @@ internal object AgentModelClient {
         /** Responses 接口启用托管搜索时不注册本地 web_search，避免同名工具冲突。 */
         val usesHostedWebSearch: Boolean
             get() = hostedWebSearchEnabled && openAiEndpointMode == OpenAiEndpointMode.RESPONSES
+
+        /**
+         * 解析后的来源类型：显式 sourceType 优先，其次按 providerId 与 baseUrl 推断。
+         *
+         * 请求构建、推理参数与「是否 Index-Translate」原先各写一遍同样的 resolve，
+         * 新增来源时容易漏改；统一收敛到这一个派生属性。
+         */
+        val sourceType: String
+            get() = ProviderSourceRegistry.resolve(
+                providerId = providerId,
+                sourceType = providerSourceType,
+                baseUrl = baseUrl,
+                providerType = providerType,
+            )
+
+        /**
+         * 是否 B 站 Index-Translate 公共端点。
+         *
+         * 该端点无需 API Key，且完全不支持 function calling（请求体带 `tools` / `tool_choice`
+         * 一律 400），所以「必须填 Key」的本地校验与一次性辅助请求都要按此豁免。
+         */
+        val isIndexTranslateSource: Boolean
+            get() = sourceType == ProviderSourceTypes.INDEX_TRANSLATE
     }
 
     /**
@@ -918,7 +989,7 @@ internal object AgentModelClient {
     }
 
     /**
-     * 缓存优先转发（search/group 档）的会话级原生组集合。
+     * 缓存优先转发（渐进档）的会话级原生组集合。
      *
      * 集合决定「哪些延迟组下发原生 schema」。它必须在 run 开始前就固定：run 中途变一次，
      * `tools` 就变一次，而 `tools` 排在 system 与历史之前，会连带整段前缀失效。
@@ -1001,7 +1072,19 @@ internal object AgentModelClient {
         /** [openedGroupIds] 为 null 表示全量（always 模式或「所有组已打开」）。 */
         fun appendTools(destination: JSONArray, openedGroupIds: Set<String>?)
 
+        /** 缓存优先档：常驻工具（server 级或工具级 alwaysLoad）仍以原生 schema 每轮下发。 */
+        fun appendAlwaysTools(destination: JSONArray) {}
+
         fun toolDescriptions(): Map<String, String>
+
+        /** 工具名 → `_meta` 检索补充词；只用于 tools_search 评分。 */
+        fun toolSearchHints(): Map<String, String> = emptyMap()
+
+        /** 工具名 → `select:` 可用的别名（MCP 原始名、`server/tool`、标题）。 */
+        fun toolAliases(): Map<String, List<String>> = emptyMap()
+
+        /** 本轮不可用的 MCP server：server 名 → 原因。 */
+        fun unavailableServers(): Map<String, String> = emptyMap()
 
         fun openedGroupIdsFrom(toolNames: Collection<String>): Set<String>
     }
@@ -1020,6 +1103,11 @@ internal object AgentModelClient {
          * 最终 assistant 自己组织的答复不受此标记影响。
          */
         val sensitive: Boolean = false,
+        /**
+         * 必须出现在最终答复里的交付物 Markdown（如子代理生成的图片）。
+         * 只用于收束答复时补齐渲染，不进入模型输入，也不改变工具结果正文。
+         */
+        val replyMarkdown: String = "",
     )
 
     /** 图片引用：入口侧可为本地 URI/路径，进入模型协议前必须解析为远程 URL 或 data URL。 */

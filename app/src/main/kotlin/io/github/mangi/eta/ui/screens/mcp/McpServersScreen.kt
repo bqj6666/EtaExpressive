@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -15,8 +16,12 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ToggleOff
+import androidx.compose.material.icons.rounded.ToggleOn
 import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -25,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +47,7 @@ import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.mcp.McpServerManager
 import io.github.mangi.eta.data.model.McpAuthorizationType
+import io.github.mangi.eta.data.model.McpDiscoveryTruncation
 import io.github.mangi.eta.data.model.McpToolDefinition
 import io.github.mangi.eta.data.repository.McpServerRepository
 import io.github.mangi.eta.ui.adaptive.EtaDialog
@@ -60,7 +67,9 @@ import io.github.mangi.eta.ui.adaptive.EtaSelectionAction
 import io.github.mangi.eta.ui.adaptive.EtaSelectionBar
 import io.github.mangi.eta.ui.adaptive.EtaSelectionBarOverlay
 import io.github.mangi.eta.ui.adaptive.EtaSelectionBottomSpacer
+import io.github.mangi.eta.ui.adaptive.EtaSelectionEntryAction
 import io.github.mangi.eta.ui.adaptive.EtaSelectionTopBarAction
+import io.github.mangi.eta.ui.adaptive.EtaSwitch
 import io.github.mangi.eta.ui.adaptive.EtaSwitchRow
 import io.github.mangi.eta.ui.adaptive.EtaTrailingChevron
 import io.github.mangi.eta.ui.adaptive.rememberFabExpandedState
@@ -205,7 +214,11 @@ internal fun McpServersScreen(
                         McpServerRow(
                             serverName = server.name,
                             summary = stringResource(
-                                R.string.mcp_server_row_summary,
+                                if (server.toolsTruncationReason != null) {
+                                    R.string.mcp_server_row_summary_truncated
+                                } else {
+                                    R.string.mcp_server_row_summary
+                                },
                                 server.activeTools.size,
                                 server.tools.size,
                             ),
@@ -337,6 +350,7 @@ private fun McpServerRow(
 @Composable
 internal fun McpServerDetailScreen(
     serverId: String,
+    onEdit: () -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -344,16 +358,52 @@ internal fun McpServerDetailScreen(
     val scope = rememberCoroutineScope()
     val servers by McpServerRepository.serversFlow().collectAsState(initial = emptyList())
     val server = servers.firstOrNull { it.id == serverId }
+    val view = LocalView.current
     var working by remember { mutableStateOf(false) }
     var pendingRiskyTool by remember { mutableStateOf<McpToolDefinition?>(null) }
     var showDelete by remember { mutableStateOf(false) }
     var showToken by remember { mutableStateOf(false) }
     var token by remember { mutableStateOf("") }
+    // 工具多选：入口在「工具 · N」段标题行（Checklist→Close 原位切换），长按工具行也可进入。
+    // 勾选只作用于工具，服务器级设置行不受影响。
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedToolNames by remember { mutableStateOf(setOf<String>()) }
+    var pendingBatchEnableTools by remember { mutableStateOf<Set<String>?>(null) }
+    val enabledToolNames = server?.enabledToolNames.orEmpty()
+    // 以服务器当前工具表为准取勾选集：刷新后消失的工具自动退出统计与批量口径。
+    val selectedTools = server?.tools?.filter { it.name in selectedToolNames }.orEmpty()
+    val allToolsSelected = server?.let { current ->
+        current.tools.isNotEmpty() && current.tools.all { it.name in selectedToolNames }
+    } ?: false
+    val allSelectedToolsEnabled = selectedTools.isNotEmpty() &&
+        selectedTools.all { it.name in enabledToolNames }
+
+    // 返回键优先退出多选，不退页面。
+    val selectionBackState = rememberNavigationEventState(NavigationEventInfo.None)
+    NavigationBackHandler(
+        state = selectionBackState,
+        isBackEnabled = selectionMode,
+        onBackCompleted = {
+            selectionMode = false
+            selectedToolNames = emptySet()
+        },
+    )
+
+    fun exitSelection() {
+        selectionMode = false
+        selectedToolNames = emptySet()
+    }
 
     EtaScaffoldPage(
         title = server?.name ?: stringResource(R.string.route_mcp_server_detail),
         onBack = onBack,
         actions = {
+            McpActionIcon(
+                icon = Icons.Rounded.Edit,
+                contentDescription = stringResource(R.string.mcp_edit_server),
+                enabled = server != null,
+                onClick = onEdit,
+            )
             McpActionIcon(
                 icon = Icons.Rounded.Refresh,
                 contentDescription = stringResource(R.string.mcp_refresh_tools),
@@ -368,7 +418,16 @@ internal fun McpServerDetailScreen(
                         Toast.makeText(
                             context,
                             result.fold(
-                                onSuccess = { resources.getString(R.string.mcp_refreshed, it.tools.size) },
+                                onSuccess = {
+                                    resources.getString(
+                                        if (it.toolsTruncationReason != null) {
+                                            R.string.mcp_refreshed_truncated
+                                        } else {
+                                            R.string.mcp_refreshed
+                                        },
+                                        it.tools.size,
+                                    )
+                                },
                                 onFailure = { it.message ?: resources.getString(R.string.mcp_refresh_failed) },
                             ),
                             Toast.LENGTH_SHORT,
@@ -407,6 +466,20 @@ internal fun McpServerDetailScreen(
                     )
                 }
                 item {
+                    // 常驻加载：开启后该 server 的工具直接进 tools，不再折叠成延迟组。
+                    EtaSwitchRow(
+                        title = stringResource(R.string.mcp_always_load),
+                        summary = stringResource(R.string.mcp_always_load_summary),
+                        checked = server.alwaysLoad,
+                        leading = { PreferenceIcon(icon = Icons.Rounded.Layers) },
+                        onCheckedChange = { enabled ->
+                            scope.launch(Dispatchers.IO) {
+                                McpServerRepository.update(server.copy(alwaysLoad = enabled))
+                            }
+                        },
+                    )
+                }
+                item {
                     McpClickableRow(
                         title = stringResource(R.string.mcp_update_token),
                         summary = stringResource(
@@ -422,39 +495,89 @@ internal fun McpServerDetailScreen(
                 }
             }
         }
+        server.toolsTruncationReason?.let { reason ->
+            item(key = "tools-truncated") {
+                EtaNoticeText(
+                    title = stringResource(R.string.mcp_tools_truncated_title, server.tools.size),
+                    summary = stringResource(reason.summaryRes()),
+                    modifier = mcpGroupModifier(),
+                )
+            }
+        }
         item(key = "tools") {
-            EtaSegmentedColumn(
-                modifier = mcpGroupModifier(),
-                title = stringResource(R.string.mcp_tools_count, server.tools.size),
-            ) {
-                if (server.tools.isEmpty()) {
-                    item {
-                        EtaSegmentedItemContainer {
-                            ListEmptyState(
-                                title = stringResource(R.string.mcp_no_tools),
-                                summary = stringResource(R.string.mcp_refresh_tools_hint),
-                            )
+            Column(modifier = mcpGroupModifier()) {
+                // 段标题行：多选态把「已选 n 项」并入标题；右端纯图标入口原位切换
+                // （与模型列表 / 搜索结果计数行同款），进入多选不复用顶栏刷新位。
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = EtaSegmentedTitleSpacing),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    M3Text(
+                        text = if (selectionMode) {
+                            stringResource(R.string.mcp_tools_count, server.tools.size) + " · " +
+                                stringResource(R.string.media_selected_count, selectedTools.size)
+                        } else {
+                            stringResource(R.string.mcp_tools_count, server.tools.size)
+                        },
+                        style = MaterialTheme.typography.titleSmallEmphasized,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    EtaSelectionEntryAction(
+                        selectionMode = selectionMode,
+                        onToggle = {
+                            TouchHaptics.click(view)
+                            if (selectionMode) exitSelection() else selectionMode = true
+                        },
+                        enabled = server.tools.isNotEmpty() || selectionMode,
+                    )
+                }
+                EtaSegmentedColumn {
+                    if (server.tools.isEmpty()) {
+                        item {
+                            EtaSegmentedItemContainer {
+                                ListEmptyState(
+                                    title = stringResource(R.string.mcp_no_tools),
+                                    summary = stringResource(R.string.mcp_refresh_tools_hint),
+                                )
+                            }
                         }
-                    }
-                } else {
-                    // 每个工具一条独立分段行，首末项自动接管外圆角，符合 KernelSU 分段列表约定。
-                    server.tools.forEach { tool ->
-                        item(key = tool.name) {
-                            val checked = tool.name in server.enabledToolNames
-                            EtaSwitchRow(
-                                title = tool.title.ifBlank { tool.name },
-                                summary = toolSummary(tool),
-                                checked = checked,
-                                onCheckedChange = { enabled ->
-                                    if (enabled && tool.readOnlyHint != true) {
-                                        pendingRiskyTool = tool
-                                    } else {
-                                        scope.launch(Dispatchers.IO) {
-                                            McpServerRepository.setToolEnabled(serverId, tool.name, enabled)
+                    } else {
+                        // 每个工具一条独立分段行，首末项自动接管外圆角，符合 KernelSU 分段列表约定。
+                        server.tools.forEach { tool ->
+                            item(key = tool.name) {
+                                McpToolRow(
+                                    title = tool.title.ifBlank { tool.name },
+                                    summary = toolSummary(tool),
+                                    selectionMode = selectionMode,
+                                    checked = tool.name in selectedToolNames,
+                                    switchChecked = tool.name in server.enabledToolNames,
+                                    onToggle = { enabled ->
+                                        if (enabled && tool.readOnlyHint != true) {
+                                            pendingRiskyTool = tool
+                                        } else {
+                                            scope.launch(Dispatchers.IO) {
+                                                McpServerRepository.setToolEnabled(serverId, tool.name, enabled)
+                                            }
                                         }
-                                    }
-                                },
-                            )
+                                    },
+                                    onToggleChecked = {
+                                        selectedToolNames = if (tool.name in selectedToolNames) {
+                                            selectedToolNames - tool.name
+                                        } else {
+                                            selectedToolNames + tool.name
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (!selectionMode) {
+                                            selectionMode = true
+                                            selectedToolNames = setOf(tool.name)
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -470,6 +593,100 @@ internal fun McpServerDetailScreen(
                     )
                 }
             }
+        }
+        item(key = "bottom_spacer", contentType = "spacer") {
+            // 多选操作栏悬浮在底部时预留高度，避免遮挡最后一个列表项。
+            EtaSelectionBottomSpacer(isSelecting = selectionMode)
+        }
+    }
+
+    // 批量启停操作栏：共享多选套件的官方 M3E 浮动药丸，底部居中悬浮。
+    Box(modifier = Modifier.fillMaxSize()) {
+        EtaSelectionBarOverlay(visible = selectionMode) {
+            EtaSelectionBar(
+                selectedCount = selectedTools.size,
+                allSelected = allToolsSelected,
+                onSelectAll = {
+                    TouchHaptics.click(view)
+                    selectedToolNames = if (allToolsSelected) {
+                        emptySet()
+                    } else {
+                        server?.tools?.map { it.name }?.toSet().orEmpty()
+                    }
+                },
+                actions = listOf(
+                    // 批量启停：按勾选集合状态自适应（全部已启用 → 停用，否则启用）。
+                    EtaSelectionAction(
+                        icon = if (allSelectedToolsEnabled) Icons.Rounded.ToggleOff else Icons.Rounded.ToggleOn,
+                        contentDescription = stringResource(
+                            if (allSelectedToolsEnabled) {
+                                R.string.mcp_disable_selected_tools
+                            } else {
+                                R.string.mcp_enable_selected_tools
+                            },
+                        ),
+                        onClick = {
+                            TouchHaptics.click(view)
+                            if (allSelectedToolsEnabled) {
+                                scope.launch(Dispatchers.IO) {
+                                    McpServerRepository.setToolsEnabled(
+                                        serverId,
+                                        selectedTools.map { it.name },
+                                        false,
+                                    )
+                                }
+                            } else {
+                                // 只对尚未启用的工具生效；其中含可能改数据的工具时先确认。
+                                val toEnable = selectedTools.filterNot { it.name in enabledToolNames }
+                                when {
+                                    toEnable.isEmpty() -> Unit
+                                    toEnable.any { it.readOnlyHint != true } -> {
+                                        pendingBatchEnableTools = toEnable.map { it.name }.toSet()
+                                    }
+                                    else -> {
+                                        scope.launch(Dispatchers.IO) {
+                                            McpServerRepository.setToolsEnabled(
+                                                serverId,
+                                                toEnable.map { it.name },
+                                                true,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                ),
+            )
+        }
+    }
+
+    // 批量启用可能改数据的工具：与单条启用同一口径，执行前二次确认。
+    pendingBatchEnableTools?.let { pending ->
+        val riskyCount = server?.tools?.count { it.name in pending && it.readOnlyHint != true } ?: 0
+        EtaDialog(
+            show = true,
+            title = stringResource(R.string.mcp_batch_enable_risky_tools),
+            summary = stringResource(
+                R.string.mcp_batch_enable_risky_tools_summary,
+                riskyCount,
+                server?.name.orEmpty(),
+            ),
+            onDismissRequest = { pendingBatchEnableTools = null },
+            actions = {
+                EtaDialogActions(
+                    confirmText = stringResource(R.string.mcp_enable_tool),
+                    destructive = true,
+                    onCancel = { pendingBatchEnableTools = null },
+                    onConfirm = {
+                        scope.launch(Dispatchers.IO) {
+                            McpServerRepository.setToolsEnabled(serverId, pending, true)
+                        }
+                        pendingBatchEnableTools = null
+                    },
+                )
+            },
+        ) {
         }
     }
 
@@ -559,6 +776,48 @@ internal fun McpServerDetailScreen(
     }
 }
 
+/**
+ * MCP 工具单行：多选态行尾换官方 Checkbox，点按行切勾选、长按进多选；
+ * 常规态保持「整行 / 行尾开关都能启停」，可能改数据的工具启用前由页面弹确认。
+ */
+@Composable
+private fun McpToolRow(
+    title: String,
+    summary: String,
+    selectionMode: Boolean,
+    checked: Boolean,
+    switchChecked: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onToggleChecked: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    EtaSegmentedRow(
+        modifier = modifier.fillMaxWidth(),
+        onClick = {
+            if (selectionMode) onToggleChecked() else onToggle(!switchChecked)
+        },
+        onLongClick = onLongClick,
+        onLongClickLabel = stringResource(R.string.action_enter_selection),
+        content = { M3Text(text = title) },
+        supportingContent = { M3Text(text = summary) },
+        trailingContent = {
+            if (selectionMode) {
+                Checkbox(checked = checked, onCheckedChange = { onToggleChecked() })
+            } else {
+                EtaSwitch(
+                    checked = switchChecked,
+                    onCheckedChange = { value ->
+                        TouchHaptics.toggle(view, value)
+                        onToggle(value)
+                    },
+                )
+            }
+        },
+    )
+}
+
 @Composable
 private fun toolSummary(tool: McpToolDefinition): String = when {
     tool.readOnlyHint == true -> tool.description.ifBlank { stringResource(R.string.mcp_read_only_tool) }
@@ -618,11 +877,8 @@ private fun McpDestructiveRow(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
         leadingContent = {
-            Icon(
-                imageVector = Icons.Rounded.DeleteOutline,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.error,
-            )
+            // 破坏性行首图标统一走 PreferenceIcon(destructive)：错误色由组件给，禁用随官方 38%。
+            PreferenceIcon(icon = Icons.Rounded.DeleteOutline, destructive = true)
         },
         content = {
             M3Text(
@@ -660,4 +916,11 @@ internal fun McpTextField(
         keyboardOptions = keyboardOptions,
         visualTransformation = visualTransformation,
     )
+}
+
+private fun McpDiscoveryTruncation.summaryRes(): Int = when (this) {
+    McpDiscoveryTruncation.TOOL_LIMIT -> R.string.mcp_tools_truncated_tool_limit
+    McpDiscoveryTruncation.PAGE_LIMIT -> R.string.mcp_tools_truncated_page_limit
+    McpDiscoveryTruncation.SIZE_LIMIT -> R.string.mcp_tools_truncated_size_limit
+    McpDiscoveryTruncation.CURSOR_LOOP -> R.string.mcp_tools_truncated_cursor_loop
 }

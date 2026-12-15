@@ -58,7 +58,7 @@ internal object AnthropicMessagesProvider : AgentProviderClient {
             runController.throwIfCancelled()
             onEvent(ProviderEvent.RequestStarted)
             AgentWireRequestEstimate.publish(requestJson, capabilities.endpoint, request, onEvent, requestBody.contentLength(), serializedBody)
-            val assistant = readStreamingAssistantMessage(httpRequest, runController, onEvent, request.requiresCompleteStream)
+            val assistant = readStreamingAssistantMessage(httpRequest, config, runController, onEvent, request.requiresCompleteStream)
             onEvent(ProviderEvent.Completed(assistant.optString("finish_reason").ifBlank { null }))
             return ProviderResponse(assistant)
         } catch (throwable: Throwable) {
@@ -236,8 +236,15 @@ internal object AnthropicMessagesProvider : AgentProviderClient {
             )
     }
 
+    /**
+     * 流式读取一条 assistant 消息。[config] 由 [complete] 的作用域显式传入：此处的 [request] 是
+     * OkHttp 的 [Request]（无 `.config`），而 SSE collect 需要 `config.providerId` / `authMode`
+     * 构造 `AuthorizedProviderHttp.callFactory`，与 [OpenAiChatCompletionsProvider] 同一写法。
+     * `AgentModelClient.ModelConfig` 字段 providerId(751) / authMode(788) 已核对。
+     */
     private fun readStreamingAssistantMessage(
         request: Request,
+        config: AgentModelClient.ModelConfig,
         runController: AgentRunController,
         onEvent: (ProviderEvent) -> Unit,
         requireTerminal: Boolean,
@@ -283,6 +290,14 @@ internal object AnthropicMessagesProvider : AgentProviderClient {
         AgentSseClient.collect(
             request = request,
             runController = runController,
+            // 自建/中转 baseUrl 常带 x-api-key；跟随 302 会把密钥带去新主机，统一走
+            // AuthorizedProviderHttp 的严格客户端（API-key 档同样关闭重定向）。
+            transportFactory = AuthorizedProviderHttp.callFactory(
+                AgentHttpClient.modelClient,
+                config.providerId,
+                config.authMode,
+                runController,
+            ),
             onOpen = { code -> onEvent(ProviderEvent.ResponseHeaders(code)) },
             onJson = { payload ->
                 val message = AgentResponseFormat.parseJsonObject(payload)

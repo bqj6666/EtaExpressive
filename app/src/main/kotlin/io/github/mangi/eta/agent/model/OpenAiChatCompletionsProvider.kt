@@ -5,7 +5,7 @@ import io.github.mangi.eta.agent.runtime.AgentTokenUsage
 import io.github.mangi.eta.data.model.OpenAiEndpointMode
 import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ProviderSourceTypes
-import io.github.mangi.eta.data.provider.ProviderSourceRegistry
+import io.github.mangi.eta.data.model.SessionGatewayRule
 import java.util.UUID
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -98,12 +98,8 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
         /** 摘要请求禁调工具：见 [ProviderRequest.toolChoiceNone] 的取证说明。 */
         toolChoiceNone: Boolean = false,
     ): JSONObject {
-        val sourceType = ProviderSourceRegistry.resolve(
-            providerId = config.providerId,
-            sourceType = config.providerSourceType,
-            baseUrl = config.baseUrl,
-            providerType = config.providerType,
-        )
+        val sourceType = config.sourceType
+        val url = ProviderUrls.openAiChatCompletionsUrl(config.baseUrl)
         return JSONObject()
             .put("model", config.model)
             .put("stream", true)
@@ -111,10 +107,21 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
             .put("tools", tools)
             .put("tool_choice", "auto")
             .also { request ->
-                // 只在官方 OpenAI 写 prompt_cache_key：第三方网关对未知字段可能直接 400，
-                // DeepSeek 等端点的前缀缓存本身不需要它。
-                if (sessionId.isNotBlank() && isOfficialOpenAi(config)) {
-                    request.put("prompt_cache_key", sessionId)
+                // 官方 OpenAI 固定写 prompt_cache_key；第三方网关走用户在供应商详情里配置的
+                // 会话粘滞规则（模型/路径正则 + 字段名）才写，避免未配置的网关因未知字段 400。
+                // Responses 与 Chat Completions 共用同一套规则，否则中转网关只配了路径正则也
+                // 不会生效，多节点分片会让前缀缓存整段归零。
+                if (sessionId.isNotBlank()) {
+                    val rule = SessionGatewayRule(
+                        modelPattern = config.sessionModelPattern,
+                        pathPattern = config.sessionPathPattern,
+                        keyField = config.sessionKeyField,
+                    )
+                    if (isOfficialOpenAi(config)) {
+                        request.put("prompt_cache_key", sessionId)
+                    } else if (rule.matches(config.model, url)) {
+                        request.put(rule.safeKeyField(), sessionId)
+                    }
                 }
                 if (sourceType != ProviderSourceTypes.OPENROUTER) {
                     request.put("stream_options", JSONObject().put("include_usage", true))
@@ -146,6 +153,12 @@ internal object OpenAiChatCompletionsProvider : AgentProviderClient {
                 // 摘要请求沿用主会话工具目录以复用前缀缓存，但显式禁调工具。
                 // 放在所有分支之后：GROK 分支会重设 auto，自定义请求体也可能覆盖，此处保证权威。
                 if (toolChoiceNone && tools.length() > 0) request.put("tool_choice", "none")
+                // Index-Translate 完全不支持 function calling：正文出现 tools（哪怕是空数组）
+                // 或 tool_choice 一律 400。必须放在最后统一剥离，避免被自定义请求体重新写回。
+                if (sourceType == ProviderSourceTypes.INDEX_TRANSLATE) {
+                    request.remove("tools")
+                    request.remove("tool_choice")
+                }
             }
     }
 

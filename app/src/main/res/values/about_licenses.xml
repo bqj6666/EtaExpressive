@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="licenses_title">Open-source licenses</string>
-    <string name="licenses_row_summary">Third-party components distributed with this app</string>
     <string name="licenses_entry_proot_summary">GNU GPL v2.0 · User-mode chroot that powers the Linux environment</string>
     <string name="licenses_entry_talloc_summary">GNU LGPL v3.0 · Memory allocation library used by PRoot</string>
     <string name="licenses_entry_libandroid_shmem_summary">BSD 3-Clause · Android shared-memory compatibility layer</string>
@@ -12,5 +11,7 @@
     <string name="licenses_entry_onnxruntime_summary">MIT License · ONNX Runtime, bundled as libonnxruntime.so by the sherpa-onnx engine</string>
     <string name="licenses_entry_ncnn_summary">BSD 3-Clause · Tencent ncnn inference framework, bundled as libncnn.so by the sherpa-ncnn engine</string>
     <string name="licenses_entry_jsoup_summary">MIT License · jsoup HTML parser, bundled as a Maven dependency</string>
+    <string name="licenses_entry_ratex_summary">MIT License · Native LaTeX layout engine and Android native library</string>
+    <string name="licenses_entry_katex_fonts_summary">SIL OFL 1.1 · KaTeX font assets bundled with the formula engine</string>
     <string name="licenses_load_failed">Could not load this license file.</string>
 </resources>

@@ -31,6 +31,7 @@ internal fun AppRoute.frameDiagnosticPage(): FrameDiagnosticPage = when (this) {
     AppRoute.MimoVoices -> FrameDiagnosticPage.VoiceSettings
     AppRoute.AuxiliaryVision -> FrameDiagnosticPage.AuxiliaryVision
     AppRoute.TitleModel -> FrameDiagnosticPage.TitleModel
+    AppRoute.TranslateModel -> FrameDiagnosticPage.TranslateModel
     AppRoute.ErrorReconnectSettings -> FrameDiagnosticPage.ErrorReconnectSettings
     AppRoute.LiveActivitySettings -> FrameDiagnosticPage.Settings
     AppRoute.WebToolsSettings -> FrameDiagnosticPage.Settings
@@ -38,7 +39,7 @@ internal fun AppRoute.frameDiagnosticPage(): FrameDiagnosticPage = when (this) {
     AppRoute.MijiaOAuth -> FrameDiagnosticPage.Settings
     AppRoute.MijiaSearch -> FrameDiagnosticPage.Settings
     AppRoute.SubAgents -> FrameDiagnosticPage.SubAgents
-    is AppRoute.SubAgentPresetDetail -> FrameDiagnosticPage.SubAgents
+    is AppRoute.SubAgentDetail -> FrameDiagnosticPage.SubAgents
     AppRoute.VoiceModeSettings -> FrameDiagnosticPage.VoiceSettings
     AppRoute.AppearanceSettings -> FrameDiagnosticPage.AppearanceSettings
     AppRoute.DataBackup -> FrameDiagnosticPage.DataBackup
@@ -54,6 +55,7 @@ internal fun AppRoute.frameDiagnosticPage(): FrameDiagnosticPage = when (this) {
     AppRoute.McpServers -> FrameDiagnosticPage.McpServers
     is AppRoute.McpServerDetail -> FrameDiagnosticPage.McpServerDetail
     AppRoute.McpServerAdd -> FrameDiagnosticPage.McpServerAdd
+    is AppRoute.McpServerEdit -> FrameDiagnosticPage.McpServerEdit
     is AppRoute.ModelProviderDetail -> FrameDiagnosticPage.ModelProviderDetail
     is AppRoute.ModelProviderAuthMethod -> FrameDiagnosticPage.ModelProviderAuthMethod
     is AppRoute.ModelProviderNew -> FrameDiagnosticPage.ModelProviderNew
@@ -74,10 +76,12 @@ internal fun AppRoute.frameDiagnosticPage(): FrameDiagnosticPage = when (this) {
     AppRoute.MediaSearch -> FrameDiagnosticPage.Settings
     AppRoute.MediaIndexSettings -> FrameDiagnosticPage.Settings
     AppRoute.MobileActionsSettings -> FrameDiagnosticPage.Settings
+    AppRoute.TraditionalOcrSettings -> FrameDiagnosticPage.Settings
     AppRoute.MobileActions -> FrameDiagnosticPage.Settings
     AppRoute.ToolRecipes -> FrameDiagnosticPage.ToolRecipes
     is AppRoute.ToolRecipeEdit -> FrameDiagnosticPage.ToolRecipeEdit
     AppRoute.RemoteAgents -> FrameDiagnosticPage.Settings
     is AppRoute.RemoteAgentEditor -> FrameDiagnosticPage.Settings
-    AppRoute.PickupCodes -> FrameDiagnosticPage.Settings
+    AppRoute.PickupCodes, AppRoute.PickupRules, AppRoute.PickupRuleWords -> FrameDiagnosticPage.Settings
+    is AppRoute.PickupRuleBrand -> FrameDiagnosticPage.Settings
 }

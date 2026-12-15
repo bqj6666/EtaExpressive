@@ -104,23 +104,26 @@ class ContextOverheadBudgetTest {
         // 禁止条款约 120 token，换来的是不再出现「关了 GUI 仍尝试点击」的失败轮次。
         // 关闭说明多花的 171 token 说明组内工具不在目录、tools_use_group 打不开、调用会被拒：
         // 只说「已关闭」时模型仍会重试或变相执行，这部分是必要成本。
+        // 常驻的 translate 工具约多花 170 token：它只发一次辅助模型请求，
+        // 却让「翻译这段/这张图」不必先开组，故留在基础交互里。
         val screenOff = measure(allOff, withDisabledNotice = true)
-        assertTrue("screen-off prefix grew to ${screenOff}", screenOff.total <= 5_900)
+        assertTrue("screen-off prefix grew to ${screenOff}", screenOff.total <= 6_150)
     }
 
     @Test
     fun enabledCapabilitiesCostNothingUntilTheirGroupIsOpened() {
         // 开关全开但一个组都没打开：第一轮只付基础交互 + 一行索引。
         // 这正是「除基础交互外全延迟」要买到的东西——成本跟着需要走，不跟着开关走。
-        // 当前实测 system 3111（2026-11-14 CI）：相比 3022 的增量来自归档历史的 query
-        // 聚焦检索指引（9d7ebc449 扩写定向回读段）；同一份配置全部打开是 40905 上下。
+        // 当前实测 system 3203 / total 5971（2026-12-08 CI，v5.7.7 窗口期）：相比
+        // 3111 的增量来自本轮对话耗时页脚与工具文档措辞演进；同一份配置全部打开是 40905 上下。
+        // 常驻的 translate 工具 schema 另计约 50 token。
         val resident = measure(allOn, extensionsTools = true, personalTools = true)
         assertTrue(
             "resident prefix grew to ${resident}",
-            resident.total <= 5_700,
+            resident.total <= 6_100,
         )
         // 常驻开销里系统提示占大头，单独钉一条上界：它是唯一每轮必付、且与任务无关的部分。
-        assertTrue("resident system prompt grew to ${resident.system}", resident.system <= 3_200)
+        assertTrue("resident system prompt grew to ${resident.system}", resident.system <= 3_250)
         val screenOpened = measure(
             allOn,
             extensionsTools = true,
@@ -154,6 +157,8 @@ class ContextOverheadBudgetTest {
         // 上界：所有开关打开、所有组都被模型打开、并带上关闭说明——最坏的一轮。
         // 上一次实测 42056（system 9512 + tools 32544 / 153 个工具）：关闭说明改为按组
         // 声明「不可用」后多了约 171 token（见 screenOffKeepsTheDisabledPrefixUnderBudget）。
+        // 本轮实测 43468（system 9701 + tools 33767 / 155 个工具）：比上一轮 +1412，主要来源是
+        // 个人组新增的常驻工具 schema pickup_rule（取码识别规则）带来的 schema 与提示词增量。
         // 这一轮所有组都在场，所以按组门禁的三条指引照旧付费，省下的只有委派结果规则
         // （本 run 尚未派发，−750）、重复的一句细节处理、以及 personalTools=false 时的习惯分析句。
         // 换句话说：最坏一轮的天花板几乎没动，压的是**第一轮**和**用不到的组**。
@@ -164,7 +169,7 @@ class ContextOverheadBudgetTest {
             withDisabledNotice = true,
             openedToolGroups = AgentToolGroups.allIds,
         )
-        assertTrue("all-opened prefix grew to ${allOpened}", allOpened.total <= 42_500)
+        assertTrue("all-opened prefix grew to ${allOpened}", allOpened.total <= 44_000)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.github.mangi.eta.agent.model
 
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,7 +19,9 @@ class AgentToolSearchTest {
         description: String? = null,
         mcp: Boolean = false,
         groupId: String = "g",
-    ) = AgentToolSearch.Candidate(name, description, null, mcp, groupId)
+        searchHint: String? = null,
+        aliases: List<String> = emptyList(),
+    ) = AgentToolSearch.Candidate(name, description, searchHint, mcp, groupId, aliases)
 
     @Test fun keywordMatchesCamelCaseTokens() {
         val hits = AgentToolSearch.search(
@@ -53,6 +56,18 @@ class AgentToolSearchTest {
         assertEquals(listOf("mcp_webtools_browser_navigate_ab12"), hits.map { it.name })
     }
 
+    /** 真实装配名是 8 位十六进制摘要；分词必须仍能拆出 server/tool。 */
+    @Test fun mcpNameWithEightHexDigestStillScores() {
+        val hits = AgentToolSearch.search(
+            "browser navigate",
+            listOf(
+                candidate("mcp_webtools_browser_navigate_ab12cd34", "Navigate", mcp = true, groupId = "mcp:s1"),
+                candidate("mcp_webtools_notes_add_ef56ab78", "Add a note", mcp = true, groupId = "mcp:s1"),
+            ),
+        )
+        assertEquals(listOf("mcp_webtools_browser_navigate_ab12cd34"), hits.map { it.name })
+    }
+
     @Test fun mcpPrefixQueryReturnsPrefixMatches() {
         val hits = AgentToolSearch.search(
             "mcp_webtools_",
@@ -74,6 +89,60 @@ class AgentToolSearchTest {
             ),
         )
         assertEquals(listOf("read_file", "run_command"), hits.map { it.name })
+    }
+
+    /** `select:` 可直接用 MCP 原始工具名与 `server/tool`，不必记装配名。 */
+    @Test fun selectResolvesMcpAliases() {
+        val candidates = listOf(
+            candidate(
+                "mcp_github_create_issue_ab12",
+                mcp = true,
+                groupId = "mcp:github",
+                aliases = listOf("GitHub/create_issue", "create_issue", "Create issue"),
+            ),
+            candidate("read_file"),
+        )
+        assertEquals(
+            listOf("mcp_github_create_issue_ab12"),
+            AgentToolSearch.search("select:create_issue", candidates).map { it.name },
+        )
+        assertEquals(
+            listOf("mcp_github_create_issue_ab12"),
+            AgentToolSearch.search("select:GitHub/create_issue", candidates).map { it.name },
+        )
+    }
+
+    /** 同一裸名存在于多个 server 时全部返回，由回执按组展示，不静默挑一个。 */
+    @Test fun selectKeepsAmbiguousAliases() {
+        val candidates = listOf(
+            candidate(
+                "mcp_github_search_ab12",
+                mcp = true,
+                groupId = "mcp:github",
+                aliases = listOf("search"),
+            ),
+            candidate(
+                "mcp_gitlab_search_cd34",
+                mcp = true,
+                groupId = "mcp:gitlab",
+                aliases = listOf("search"),
+            ),
+        )
+        assertEquals(
+            setOf("mcp_github_search_ab12", "mcp_gitlab_search_cd34"),
+            AgentToolSearch.search("select:search", candidates).map { it.name }.toSet(),
+        )
+    }
+
+    @Test fun searchHintParticipatesInScoring() {
+        val hits = AgentToolSearch.search(
+            "reminder",
+            listOf(
+                candidate("create_event", "Create an event", searchHint = "schedule calendar reminder"),
+                candidate("read_file", "Read a file"),
+            ),
+        )
+        assertEquals(listOf("create_event"), hits.map { it.name })
     }
 
     @Test fun requiredTermFiltersNonMatches() {
@@ -114,10 +183,7 @@ class AgentToolSearchTest {
 
     /** tools_search 与 tools_use_group 同一门面：有可打开组才下发，全部打开后消失。 */
     @Test fun searchToolOnlyEmittedWhenGroupsOpenable() {
-        fun emittedTools(
-            opened: Set<String>,
-            toolSearchEnabled: Boolean = true,
-        ): Set<String> =
+        fun emittedTools(opened: Set<String>): Set<String> =
             AgentToolCatalog.build(
                 terminalTools = true,
                 browserTools = true,
@@ -125,7 +191,6 @@ class AgentToolSearchTest {
                 personalTools = true,
                 extensionsTools = true,
                 openedToolGroups = opened,
-                toolSearchEnabled = toolSearchEnabled,
             ).let { tools ->
                 (0 until tools.length()).mapTo(mutableSetOf()) {
                     tools.getJSONObject(it).getJSONObject("function").getString("name")
@@ -135,29 +200,6 @@ class AgentToolSearchTest {
         val allOpened = AgentToolGroups.deferredGroups.mapTo(mutableSetOf()) { it.id }
         assertFalse(AgentToolSearchCatalog.SEARCH in emittedTools(allOpened))
         assertFalse(AgentToolGroupCatalog.USE_GROUP in emittedTools(allOpened))
-    }
-
-    /** 按组档（最初行为）：tools_search 不下发，tools_use_group 照常，其余目录不变。 */
-    @Test fun groupModeKeepsUseGroupButDropsSearchTool() {
-        fun emittedTools(toolSearchEnabled: Boolean): Set<String> =
-            AgentToolCatalog.build(
-                terminalTools = true,
-                browserTools = true,
-                deviceTools = true,
-                personalTools = true,
-                extensionsTools = true,
-                toolSearchEnabled = toolSearchEnabled,
-            ).let { tools ->
-                (0 until tools.length()).mapTo(mutableSetOf()) {
-                    tools.getJSONObject(it).getJSONObject("function").getString("name")
-                }
-            }
-        val groupMode = emittedTools(toolSearchEnabled = false)
-        val searchMode = emittedTools(toolSearchEnabled = true)
-        assertFalse(AgentToolSearchCatalog.SEARCH in groupMode)
-        assertTrue(AgentToolGroupCatalog.USE_GROUP in groupMode)
-        // 除 tools_search 外目录完全一致：按组档只是去掉搜索入口，不改延迟折叠。
-        assertEquals(searchMode - AgentToolSearchCatalog.SEARCH, groupMode)
     }
 
     @Test fun searchToolSurvivesPerToolDisables() {
@@ -269,5 +311,74 @@ class AgentToolSearchTest {
             setOf("read_file", "run_command"),
             AgentToolGroups.toolNamesFromToolCallsJson(listOf(calls, "", "bad json")),
         )
+    }
+
+    /** 中文关键词靠内置别名表命中：工具名与描述都是英文，不补这层就永远搜不到。 */
+    @Test fun chineseKeywordMatchesThroughStaticHint() {
+        val hits = AgentToolSearch.search(
+            "短信",
+            listOf(
+                candidate(
+                    "search_messages",
+                    "Search SMS messages",
+                    searchHint = AgentToolSearch.staticHint("search_messages"),
+                ),
+                candidate("read_file", "Read a file"),
+            ),
+        )
+        assertEquals(listOf("search_messages"), hits.map { it.name })
+    }
+
+    /** `\b` 只认 ASCII 词：描述里的中文必须按子串匹配，否则一个都命中不了。 */
+    @Test fun chineseTermsMatchInsideDescriptions() {
+        val hits = AgentToolSearch.search(
+            "取件码",
+            listOf(
+                candidate("pickup_code", "读取取件码并展示给用户"),
+                candidate("read_file", "Read a file"),
+            ),
+        )
+        assertEquals(listOf("pickup_code"), hits.map { it.name })
+    }
+
+    /** 全部词都命中才算命中（与写给模型的 schema 语义一致）。 */
+    @Test fun allTermsMustMatchBeforeFallingBack() {
+        val hits = AgentToolSearch.search(
+            "calendar reminder",
+            listOf(
+                candidate("create_event", "Create a calendar event"),
+                candidate("set_reminder", "Set a reminder"),
+                candidate("create_reminder_event", "Create a calendar event with a reminder"),
+            ),
+        )
+        assertEquals(listOf("create_reminder_event"), hits.map { it.name })
+    }
+
+    /** 一个词都收窄不出来时退回「任一命中」，避免模型多写一个词就彻底搜不到。 */
+    @Test fun fallsBackToAnyTermWhenNothingMatchesAll() {
+        val hits = AgentToolSearch.search(
+            "calendar quantum",
+            listOf(candidate("create_event", "Create a calendar event")),
+        )
+        assertEquals(listOf("create_event"), hits.map { it.name })
+    }
+
+    /** `+term` 是显式必含词：两趟里都必须命中，退回也不放宽。 */
+    @Test fun requiredTermStillFiltersInTheFallbackPass() {
+        val hits = AgentToolSearch.search(
+            "+quantum calendar",
+            listOf(candidate("create_event", "Create a calendar event")),
+        )
+        assertTrue(hits.isEmpty())
+    }
+
+    /** 文档预算：放得下的随回执下发，放不下的只留名字。 */
+    @Test fun docsBudgetKeepsSmallDocsAndListsOmittedNames() {
+        val small = JSONObject().put("name", "a").put("parameters", JSONObject())
+        val big = JSONObject().put("name", "b").put("parameters", JSONObject().put("pad", "x".repeat(200)))
+        val selection = AgentToolDocsBudget.select(listOf(small, big), budgetChars = 100)
+        assertEquals(1, selection.docs.length())
+        assertEquals("a", selection.docs.getJSONObject(0).getString("name"))
+        assertEquals(listOf("b"), selection.omitted)
     }
 }

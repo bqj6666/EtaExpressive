@@ -64,7 +64,15 @@ import io.github.mangi.eta.agent.pickup.PickupCodeExtractor
 import io.github.mangi.eta.agent.pickup.PickupCodeNotifier
 import io.github.mangi.eta.agent.pickup.PickupCodeSettings
 import io.github.mangi.eta.agent.pickup.ocr.PickupOcrEngine
+import io.github.mangi.eta.agent.ocr.TraditionalOcrScene
+import io.github.mangi.eta.agent.ocr.TraditionalOcrSettings
+import io.github.mangi.eta.agent.ocr.TraditionalOcrTextRecognizer
+import io.github.mangi.eta.agent.model.AgentImageTranscription
 import io.github.mangi.eta.agent.model.AgentModelClient
+import io.github.mangi.eta.agent.model.AgentContextCompactor
+import io.github.mangi.eta.agent.model.AgentConversationCodec
+import io.github.mangi.eta.agent.model.ModelFeature
+import io.github.mangi.eta.agent.model.ModelFeaturePreferences
 import io.github.mangi.eta.agent.question.AgentQuestionAnswer
 import io.github.mangi.eta.agent.question.AgentQuestionCodec
 import io.github.mangi.eta.agent.question.AgentQuestionStatus
@@ -74,6 +82,7 @@ import io.github.mangi.eta.ui.app.AgentQuestionProjection
 import io.github.mangi.eta.agent.overlay.AgentHapticFeedback
 import io.github.mangi.eta.agent.overlay.AgentOverlayVisibilityPolicy
 import io.github.mangi.eta.agent.runtime.AgentEvent
+import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.agent.runtime.AgentExternalArchivePayload
 import io.github.mangi.eta.agent.runtime.AgentLiveRunHandoff
 import io.github.mangi.eta.agent.runtime.AgentRuntimeClient
@@ -140,6 +149,37 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
     private val conversationKey = "eta_assistant_${UUID.randomUUID()}"
     private var conversationHistory = emptyList<AgentModelClient.ConversationMessage>()
 
+    /**
+     * 最近一次纯本地取码的反馈素材（识别结果、OCR 原文、入口截图 data URL）。
+     *
+     * 只在内存里保留到「识别有误」被点击或面板关闭；不写盘，也不进会话历史。
+     */
+    private var pickupFeedback: EtaPickupFeedback? = null
+
+    /** 预填协程与清理之间的失效令牌：关窗/重新识别后迟到的结果不得再改输入框。 */
+    private var pickupFeedbackToken = 0
+
+    /** 下一次提交是否使用 `pickup_rule` 专用工具预设（预填的反馈提示词）。 */
+    private var pendingPickupFeedbackPreset = false
+
+    /**
+     * 已提交、尚未并入 [conversationHistory] 的本轮用户消息。
+     *
+     * 正常完成时由终态一次性并入「用户消息 + transcript」；用户停止 / 失败时也必须并入，
+     * 否则下一轮请求只带历史，看不到刚发的那条消息与附件，模型会当成用户什么都没说过。
+     * 提交瞬间先放预览版兜底（图片尚未重编码），协程准备好真正的 prompt 后再升级一次。
+     */
+    @Volatile private var pendingUserTurn: PendingUserTurn? = null
+
+    private data class PendingUserTurn(
+        val runId: String,
+        val text: String,
+        val images: List<AgentModelClient.ModelImage>,
+    ) {
+        fun message(): AgentModelClient.ConversationMessage =
+            AgentModelClient.buildUserHistoryMessage(text, images).copy(turnId = runId)
+    }
+
     private var windowManager: WindowManager? = null
     private var windowView: ComposeView? = null
     private var windowParams: WindowManager.LayoutParams? = null
@@ -172,6 +212,20 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
     private var entryGeneration = 0L
     private var presentedEntryGeneration = -1L
     private var screenContextAttachment: EtaScreenContextAttachment? = null
+    /**
+     * 当前入口截图是否来自 root/Shizuku 兜底：该路径不经过无障碍的 secure 窗口过滤，
+     * 可能截到银行/验证码等受保护界面，因此只作为「可手动选择」的预览，不自动随消息发送。
+     */
+    private var screenContextAttachmentFromFallback = false
+    /**
+     * 唤醒时对前台应用窗口的判定（包名 + 是否有密码框）。
+     *
+     * 点击预设时浮窗已获得焦点，不能再用 `rootInActiveWindow` 重读屏幕（只会读到 Eta 面板），
+     * 因此把唤醒时这一帧的判定留到学习环节复用：密码 / 支付页上的点击一律不记频次、不学关联；
+     * 关联也记在截图所属的应用上，而不是点击瞬间恰好位于下方的前台应用。
+     */
+    @Volatile private var entryForegroundPackage: String? = null
+    @Volatile private var entryHasPasswordField = false
     private var hiddenForForegroundOperation = false
     private var exitAnimationRequested by mutableStateOf(false)
     private var inputFocusRequestKey by mutableIntStateOf(-1)
@@ -343,15 +397,20 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             AndroidAgentLogger.warnThrottled("eta_assistant_overlay_permission_missing") {
                 "Eta assistant overlay permission is missing"
             }
+            // 不能静默 stopSelf：这条路径由系统助手会话在后台拉起，用户看到的只是
+            // 「长按没反应」。通知带悬浮窗授权入口，关闭通知时退回 Toast。
+            AssistantWakeNotifier.notifyOverlayPermissionMissing(this)
             stopSelf()
             return
         }
         performWakeHaptic()
-        // 主应用已在前台：不再叠一层弹窗——直接在主应用内响应（语音识别 → 聊天输入区听写；
+        // 主应用界面可见：不再叠一层弹窗——直接在主应用内响应（语音识别 → 聊天输入区听写；
         // 键盘 → 聚焦聊天输入框）。先收起不可见的系统会话（存活会话会经 onBackPressed 吞
         // 主应用 BACK），浮窗若在屏（如应用外唤起后切回主应用）也一并收起——run 挂在
         // Runtime 的独立 runScope 上，继续推进不受影响。
-        if (MainActivity.isForeground) {
+        // 这里判「可见」而不是「resumed」：电源键链路会先拉起透明桥 Activity，它把主页压到
+        // pause（但仍可见），按 resumed 记账就会把主页唤醒误判成后台唤起而叠出弹窗。
+        if (MainActivity.isVisible) {
             EtaVoiceInteractionSession.requestHideForForegroundOperation(this)
             dismissAndStop()
             if (Prefs.assistantEntryMode() == AssistantEntryMode.VOICE && startVoiceEntry()) {
@@ -405,6 +464,8 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         val generation = ++entryGeneration
         presentedEntryGeneration = -1L
         screenContextAttachment = null
+        entryForegroundPackage = null
+        entryHasPasswordField = false
         composerTextFieldState.setTextAndPlaceCursorAtEnd("")
         composerState.clearAttachments()
         uiState = EtaVoiceUiState(
@@ -421,7 +482,7 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             entryCaptureJob = scope.launch {
                 presentEntry(generation, voiceWake)
                 val attachment = captureFallbackAttachment()
-                finalizeEntryCapture(generation, voiceWake, attachment)
+                finalizeEntryCapture(generation, voiceWake, attachment, fromFallback = true)
             }
             return
         }
@@ -434,13 +495,14 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                 },
             )
             val bitmap = result.bitmap
-            val attachment = if (bitmap == null || result.criticalWindowMissing) {
+            val usedFallback = bitmap == null || result.criticalWindowMissing
+            val attachment = if (usedFallback) {
                 // 无障碍没拿到帧：按「屏幕截图方式」设置兜底（root/Shizuku）。
                 captureFallbackAttachment()
             } else {
                 encodeScreenContextAttachment(bitmap)
             }
-            finalizeEntryCapture(generation, voiceWake, attachment)
+            finalizeEntryCapture(generation, voiceWake, attachment, fromFallback = usedFallback)
         }
     }
 
@@ -456,6 +518,7 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         generation: Long,
         voiceWake: Boolean,
         attachment: EtaScreenContextAttachment?,
+        fromFallback: Boolean,
     ) {
         scope.launch {
             // 学习顺序在 IO 线程先读好：它只是 chips 的初始底座，不能占主线程做磁盘读。
@@ -470,6 +533,7 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                 if (generation != entryGeneration) return@withContext
                 entryCaptureJob = null
                 screenContextAttachment = attachment
+                screenContextAttachmentFromFallback = attachment != null && fromFallback
                 uiState = uiState.copy(
                     screenContext = if (attachment == null) {
                         EtaScreenContextUiState(
@@ -526,27 +590,49 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         }
     }.getOrNull()
 
+    /** 一次采集到的前台应用屏幕：包名 + 排序信号。 */
+    private data class CapturedForegroundScreen(
+        val packageName: String?,
+        val signal: EtaScreenSignal,
+    )
+
     /**
-     * 采集当前屏幕的无障碍信号（文本 + 密码框）。
+     * 采集前台应用的无障碍信号（包名、文本、密码框）。
+     *
+     * 必须走 [AgentAccessibilityService.captureForegroundApplicationScreen]，不能读
+     * `rootInActiveWindow`：入口浮窗挂出后会获得输入焦点，后者只会返回 Eta 自己的面板，
+     * 把浮窗文案当成屏幕内容、让包名先验失效，还会漏掉真正的密码框。
      *
      * 在排序阶段读，而不是复用截屏那次调用：`captureScreenshotExcludingOverlays` 只回
      * 位图，不回节点树，两者没有可复用的中间结果。这次查询经 `runOnMainSync` 投递到
      * 主线程，是纯内存遍历（上限 120 节点），相对 OCR 可忽略。
      *
      * 读不到（无障碍未启用 / 节点被系统裁剪）时返回空信号，排序退回 OCR。
-     * 敏感页判定依赖这里的密码框结果，因此无法省掉这一次查询。
      */
-    private fun captureScreenSignal(): EtaScreenSignal =
+    private fun captureForegroundScreen(): CapturedForegroundScreen =
         runCatching {
             val service = AgentAccessibilityService.current()
-                ?: return@runCatching EtaScreenSignal(text = "", hasPasswordField = false)
-            val nodes = service.queryNodes(EtaScreenWakeOcr.accessibilityNodeLimit())
-            EtaScreenWakeOcr.screenSignalOf(nodes)
+                ?: return@runCatching CapturedForegroundScreen(
+                    packageName = null,
+                    signal = EtaScreenSignal(text = "", hasPasswordField = false),
+                )
+            val screen = service.captureForegroundApplicationScreen(
+                EtaScreenWakeOcr.accessibilityNodeLimit(),
+            )
+            CapturedForegroundScreen(
+                packageName = screen.packageName,
+                signal = EtaScreenWakeOcr.screenSignalOf(screen.nodes),
+            )
         }.onFailure {
             AndroidAgentLogger.warnThrottled("eta_screen_ranking_a11y_failed") {
                 "Eta screen ranking accessibility signal failed: type=${it.javaClass.simpleName}"
             }
-        }.getOrDefault(EtaScreenSignal(text = "", hasPasswordField = false))
+        }.getOrDefault(
+            CapturedForegroundScreen(
+                packageName = null,
+                signal = EtaScreenSignal(text = "", hasPasswordField = false),
+            ),
+        )
 
     /**
      * 唤醒识别 + 定序，结果回写 UI（闸门置 true 让 chips 亮出）。
@@ -623,20 +709,24 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             .getOrDefault(emptyMap())
         val reference = attachment.image.reference
 
-        // 包名与无障碍信号各一次查询、零 OCR，先拿到再决定要不要识别。
-        val foregroundPackage = runCatching {
-            AgentAccessibilityService.current()?.currentPackageName()
-        }.getOrNull()
-        val signal = captureScreenSignal()
+        // 包名与无障碍信号一次查询、零 OCR，先拿到再决定要不要识别。
+        val foregroundScreen = captureForegroundScreen()
+        val foregroundPackage = foregroundScreen.packageName
+        val signal = foregroundScreen.signal
+        // 留给点击学习：浮窗获得焦点后无法再重读这一帧，包名与密码页判定必须在这里记下来。
+        entryForegroundPackage = foregroundPackage
+        entryHasPasswordField = signal.hasPasswordField
 
         // 敏感页（支付 / 银行 / 密码框 / 系统设置）整体放弃排序：
         // 屏幕文本等于用户正在做什么，这类页面不推断、不学习、不记频次。
+        // 顺序退回「已学习顺序」而不是出厂固定顺序：这也是用户肌肉记忆里的稳定排列，
+        // 且不包含任何本屏信息，不会让敏感页每次唤醒都跳一次位。
         if (EtaScreenPresetAffinity.isSensitiveScreen(
                 packageName = foregroundPackage,
                 hasPasswordField = signal.hasPasswordField,
             )
         ) {
-            settleRanking(ScreenContextPreset.entries, generation)
+            settleRanking(learned.ifEmpty { ScreenContextPreset.entries }, generation)
             return
         }
         val affinity = runCatching {
@@ -844,6 +934,7 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                         onScreenContextSelect = ::selectScreenContext,
                         onScreenContextRemove = ::removeScreenContext,
                         onScreenContextPreset = ::submitScreenContextPreset,
+                        onPickupFeedback = ::requestPickupFeedback,
                         onSubmit = { text -> submitInput(text) },
                         onStop = ::stopCurrentRun,
                         onClose = ::dismissAndStop,
@@ -939,7 +1030,59 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         inputFocusRequestKey++
     }
 
+    /**
+     * 屏幕取码结果卡的「识别有误」入口：把反馈提示词预填进输入框，并挂上入口截图。
+     *
+     * 一次性消费：先清 cardId 与素材，防连点；预填协程用 token 作废迟到的结果。
+     * 图片先落盘、文本与键盘最后写：文本出现即接近可发送，不能让图片晚于消息。
+     */
+    private fun requestPickupFeedback() {
+        val material = pickupFeedback ?: return
+        if (material.cardId != uiState.pickupFeedbackCardId) return
+        val token = ++pickupFeedbackToken
+        pickupFeedback = null
+        pendingPickupFeedbackPreset = true
+        uiState = uiState.copy(pickupFeedbackCardId = null)
+        val prompt = getString(
+            R.string.voice_pickup_feedback_prompt,
+            formatPickupFeedbackResults(
+                material.recognizedLines,
+                getString(R.string.voice_pickup_feedback_no_code),
+            ),
+            pickupFeedbackRawText(
+                material.rawText,
+                getString(R.string.voice_pickup_feedback_raw_none),
+            ),
+        )
+        scope.launch {
+            material.screenshotReference?.let { composerState.attachImageAwait(it) }
+            withContext(Dispatchers.Main.immediate) {
+                if (token != pickupFeedbackToken) return@withContext
+                composerTextFieldState.setTextAndPlaceCursorAtEnd(prompt)
+                showKeyboard()
+            }
+        }
+    }
+
+    /** 任何一次发送、重新识别或关窗都清掉反馈素材与预设，避免入口/工具选择残留。 */
+    private fun clearPickupFeedback() {
+        pickupFeedback = null
+        pendingPickupFeedbackPreset = false
+        pickupFeedbackToken++
+        if (uiState.pickupFeedbackCardId != null) {
+            uiState = uiState.copy(pickupFeedbackCardId = null)
+        }
+    }
+
     private fun submitInput(prompt: String) {
+        // 取码反馈预填后的第一次提交强制下发 pickup_rule / pickup_code：
+        // 普通渐进加载不保证首轮目录里有它，模型只能绕 tools_search。
+        val toolPreset = if (pendingPickupFeedbackPreset) {
+            AgentVoiceToolPresets.SCREEN_PICKUP_RULE
+        } else {
+            ""
+        }
+        clearPickupFeedback()
         // 生成中：与应用内输入区一致。输入框保持可编辑，尾部按钮回到「发送」，
         // 此时提交的内容作为追加指令（steering）送进当前 run，而不是被丢弃。
         val runId = activeRunId
@@ -956,6 +1099,7 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         if (!uiState.screenContext.selected &&
             uiState.screenContext.phase == EtaScreenContextPhase.AVAILABLE &&
             screenContextAttachment != null &&
+            !screenContextAttachmentFromFallback &&
             AgentScreenIntent.matches(normalized)
         ) {
             uiState = uiState.copy(
@@ -966,7 +1110,7 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                 ),
             )
         }
-        submitPrompt(normalized)
+        submitPrompt(normalized, toolPreset = toolPreset)
     }
 
     /**
@@ -1062,7 +1206,28 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
+    /**
+     * 预览 data URL 直接作为历史里的媒体引用：它们已经是 provider 可接受的
+     * `data:` 地址，不需要再解码原图。非预览地址（本地文件 / content URI）
+     * 不能写进历史消息，跳过以免触发 `AgentConversationCodec.userMessage` 的引用校验。
+     */
+    private fun previewHistoryImages(previews: List<String>): List<AgentModelClient.ModelImage> =
+        previews.mapNotNull { reference ->
+            val media = reference.startsWith("data:image/", ignoreCase = true) ||
+                reference.startsWith("data:video/", ignoreCase = true) ||
+                reference.startsWith("http://", ignoreCase = true) ||
+                reference.startsWith("https://", ignoreCase = true)
+            if (!media) return@mapNotNull null
+            AgentModelClient.ModelImage(
+                reference = reference,
+                mimeType = if (reference.startsWith("data:video/", ignoreCase = true)) "video/mp4"
+                else "image/jpeg",
+                bytes = reference.length,
+            )
+        }
+
     private fun submitPrompt(prompt: String, toolPreset: String = "") {
+        clearPickupFeedback()
         val normalized = prompt.trim()
         if (normalized.isBlank() || activeRunId != null) return
         val attachment = screenContextAttachment.takeIf { uiState.screenContext.selected }
@@ -1086,6 +1251,14 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         composerState.clearAttachments()
         activeRunId = UUID.randomUUID().toString()
         val runId = activeRunId ?: return
+        // 写前历史：停止发生在第一轮模型响应之前时，终态 transcript 为空；这条用户轮
+        // 若不在这里落下，下一轮请求就完全看不到它。图片用预览 data URL 兜底，
+        // 协程真正物化附件后会在开跑前升级成与请求一致的版本。
+        pendingUserTurn = PendingUserTurn(
+            runId = runId,
+            text = runtimePrompt,
+            images = previewHistoryImages(previewImages),
+        )
         uiState = uiState.copy(
             phase = EtaVoicePhase.PROCESSING,
             status = EtaVoiceStatus.Reasoning,
@@ -1123,7 +1296,95 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             }
             // 输入区携带的模型 / 助手 / 思考档位 / 工具开关 → 运行时配置；
             // 取不到（理论上不会）时退回默认配置。
-            val config = composerState.buildRunConfig() ?: AgentModelClient.loadConfig()
+            val baseConfig = composerState.buildRunConfig() ?: AgentModelClient.loadConfig()
+            // 端侧 OCR 先提字是可选项：默认翻译仍走视觉识别模型，只有用户在
+            // 「端侧 OCR 模型 → 图片翻译优先用本地 OCR」开启时才先本地读字；
+            // 「整理屏幕内容」同理，本地文字不足时按场景回退（翻译回退视觉识别模型 /
+            // 整理回退原截图）。
+            val localOcrScene = when (toolPreset) {
+                AgentVoiceToolPresets.SCREEN_TRANSLATE -> TraditionalOcrScene.TRANSLATE
+                AgentVoiceToolPresets.SCREEN_ORGANIZE -> TraditionalOcrScene.ORGANIZE
+                else -> null
+            }
+            val localScreenText = if (localOcrScene != null && runImages.isNotEmpty() &&
+                TraditionalOcrSettings.isEnabledFor(applicationContext, localOcrScene)
+            ) {
+                runImages.mapNotNull { image ->
+                    runCatching {
+                        TraditionalOcrTextRecognizer.recognizeReference(
+                            context = applicationContext,
+                            reference = image.reference,
+                            // 唤醒阶段可能已对同一帧跑过 Pass1：直接接上省一次全图推理。
+                            existingPass1 = EtaScreenWakeOcrCache.take(image.reference)?.pass1,
+                        )
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                }.joinToString("\n\n").ifBlank { null }
+            } else {
+                null
+            }
+            val localMinChars = when (localOcrScene) {
+                TraditionalOcrScene.TRANSLATE -> TRANSLATE_LOCAL_OCR_MIN_CHARS
+                TraditionalOcrScene.ORGANIZE -> ORGANIZE_LOCAL_OCR_MIN_CHARS
+                else -> Int.MAX_VALUE
+            }
+            // 「翻译屏幕」改走专用翻译模型：Index-Translate 这类端到端翻译模型可直接吃
+            // 截图、直接吐译文，省掉工具往返。取不到翻译模型时保持原配置不变。
+            val config = if (toolPreset == AgentVoiceToolPresets.SCREEN_TRANSLATE) {
+                // resolveForTranslation 同时对齐重连策略并把模型按「支持视觉」处理：
+                // 端点的 vision:false 不可信，截图必须原样进入翻译模型。
+                ModelFeaturePreferences.selection(ModelFeature.TRANSLATE).resolveForTranslation(baseConfig)
+                    ?.let { translate ->
+                        // 只换「模型」这一层：助手身份与工具开关仍随本次入口配置。
+                        translate.copy(
+                            assistantId = baseConfig.assistantId,
+                            terminalTools = baseConfig.terminalTools,
+                            browserTools = baseConfig.browserTools,
+                            screenTools = baseConfig.screenTools,
+                            deviceTools = baseConfig.deviceTools,
+                            personalTools = baseConfig.personalTools,
+                        )
+                    }
+            } else {
+                null
+            } ?: baseConfig
+            // 本地 OCR 文字够用时直接采用；翻译场景本地不足才回退已配置的视觉识别模型。
+            val translatedScreenText = localScreenText?.takeIf { it.length >= localMinChars }
+                ?: if (toolPreset == AgentVoiceToolPresets.SCREEN_TRANSLATE && runImages.isNotEmpty()) {
+                    ModelFeaturePreferences.selection(ModelFeature.TRANSLATE_VISION)
+                        .resolveTranscription(baseConfig)
+                        ?.let { vision ->
+                            runImages.mapNotNull { image ->
+                                runCatching {
+                                    AgentImageTranscription.transcribe(
+                                        config = vision,
+                                        imageReference = image.reference,
+                                        controller = AgentRunController(),
+                                        sessionId = conversationKey,
+                                    )
+                                }.getOrNull()?.takeIf { it.isNotBlank() }
+                            }.joinToString("\n\n").ifBlank { null }
+                        }
+                } else {
+                    null
+                }
+            val runPrompt = translatedScreenText
+                ?.let { "$runtimePrompt\n\n[屏幕文字]\n$it" }
+                ?: runtimePrompt
+            val runImagesToSend = if (translatedScreenText != null) emptyList() else runImages
+            // 附件已按「尽量无损」档物化：把写前兜底的预览版升级成与本次请求一致的
+            // 用户轮。视频引用是本地文件路径，不能写进历史消息，按引用能力过滤掉。
+            // 只升级仍属于本轮的兜底：停止后可能已被并入历史，不能把旧轮盖到新轮上。
+            if (pendingUserTurn?.runId == runId) {
+                pendingUserTurn = PendingUserTurn(
+                    runId = runId,
+                    text = runPrompt,
+                    images = runImagesToSend.filter { image ->
+                        image.reference.startsWith("data:", ignoreCase = true) ||
+                            image.reference.startsWith("http://", ignoreCase = true) ||
+                            image.reference.startsWith("https://", ignoreCase = true)
+                    },
+                )
+            }
             val payload = AgentExternalArchivePayload(
                 userText = runtimePrompt,
                 conversationKey = conversationKey,
@@ -1150,9 +1411,9 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                     // 分支；allowUnmeasuredContextSend 同样按该分支置 true。
                     turnId = runId,
                     assistantId = config.assistantId,
-                    prompt = runtimePrompt,
+                    prompt = runPrompt,
                     config = config,
-                    images = runImages,
+                    images = runImagesToSend,
                     history = conversationHistory,
                     historyAlreadyCompacted = true,
                     modelSessionId = conversationKey,
@@ -1176,10 +1437,10 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                 runJob = null
                 // 已在浮窗里跑完：没有可交接的实时流了，结果由归档进应用内历史。
                 if (activeRunHandoff?.runId == runId) activeRunHandoff = null
+                // 无论成功还是失败，本轮用户输入都要并入历史：停止 / 失败后用户接着
+                // 发下一条时，模型仍能看到上一轮说过什么、带了什么附件。
+                commitPendingUserTurn(runId, result.transcript)
                 if (result.ok) {
-                    conversationHistory = conversationHistory +
-                        AgentModelClient.buildUserHistoryMessage(runtimePrompt, runImages) +
-                        result.transcript
                     uiState = uiState.copy(
                         phase = EtaVoicePhase.READY,
                         status = EtaVoiceStatus.Completed,
@@ -1561,6 +1822,46 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             ?.toIntOrNull()
     }
 
+    /**
+     * 把本轮已提交的用户轮并入 [conversationHistory]（可附终态 transcript）。
+     * 只在成功时并入会让「停止 / 失败后的下一轮」读不到刚发出的消息。
+     */
+    private fun commitPendingUserTurn(
+        runId: String,
+        transcript: List<AgentModelClient.ConversationMessage> = emptyList(),
+    ) {
+        val pending = pendingUserTurn?.takeIf { it.runId == runId } ?: return
+        pendingUserTurn = null
+        val base = conversationHistory + pending.message() + transcript
+        conversationHistory = base + missingSteerSupplementTurns(runId, base)
+    }
+
+    /**
+     * 追加指令（steer）已送达时气泡立刻出现，但历史只靠终态 transcript 写入。
+     * 浮窗在用户停止时直接取消 run、丢弃终态，失败路径也可能没有这句指令；
+     * 这里按轮次把历史里缺失的追加补上，已随 transcript 落地的同文条目不重复。
+     */
+    private fun missingSteerSupplementTurns(
+        runId: String,
+        history: List<AgentModelClient.ConversationMessage>,
+    ): List<AgentModelClient.ConversationMessage> {
+        val supplements = uiState.messages.filterIsInstance<UserMessageUi>()
+            .filter { it.id.startsWith("user-$runId-supplement-") }
+        if (supplements.isEmpty()) return emptyList()
+        val known = history
+            .filter { it.role.equals("user", ignoreCase = true) && it.turnId == runId }
+            .mapTo(mutableSetOf()) { AgentConversationCodec.textContent(it).trim() }
+        return supplements.mapNotNull { user ->
+            val wrapped = AgentContextCompactor.steeringUserContent(user.content).trim()
+            if (wrapped in known) return@mapNotNull null
+            known += wrapped
+            AgentModelClient.buildUserHistoryMessage(
+                text = wrapped,
+                images = previewHistoryImages(user.images),
+            ).copy(turnId = runId)
+        }
+    }
+
     private fun stopCurrentRun() {
         val runId = activeRunId
         if (runId != null) {
@@ -1570,6 +1871,9 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             runJob = null
             runScope?.cancel()
             runScope = null
+            // 停止发生在第一轮响应之前时 transcript 为空：先把已发出的用户轮写进历史，
+            // 否则用户紧接着发下一条，模型会当成上一句从没说过。
+            commitPendingUserTurn(runId)
             uiState = uiState.copy(
                 phase = EtaVoicePhase.READY,
                 status = EtaVoiceStatus.Stopped,
@@ -1688,14 +1992,20 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         // 记一次点击：用于「无上下文命中」时的低频换位（EtaScreenPresetUsage）与表外应用的
         // 包名关联学习（EtaScreenPresetAffinity）。落盘一律走 IO，不能落在点击的首帧上。
         scope.launch(Dispatchers.IO) {
-            val foregroundPackage = runCatching {
-                AgentAccessibilityService.current()?.currentPackageName()
-            }.getOrNull()
+            // 优先用唤醒那一帧记下的应用：截图属于它，学习也应记在它名下。
+            // 排序关闭时没有采集（设置页承诺不读屏幕内容），才退回窗口枚举取当前应用；
+            // 不能用 rootInActiveWindow——点击发生在 Eta 浮窗上，它只会返回 Eta 自己。
+            val foregroundPackage = (
+                entryForegroundPackage
+                    ?: runCatching {
+                        AgentAccessibilityService.current()?.foregroundApplicationPackageName()
+                    }.getOrNull()
+                )?.takeIf { it != applicationContext.packageName }
             // 敏感页上的点击不参与任何学习：那里的行为最能暴露用户私事，
-            // 记下来既无助于排序，也不该留下痕迹。
+            // 记下来既无助于排序，也不该留下痕迹。密码框判定沿用唤醒时的那一帧。
             if (EtaScreenPresetAffinity.isSensitiveScreen(
                     packageName = foregroundPackage,
-                    hasPasswordField = false,
+                    hasPasswordField = entryHasPasswordField,
                 )
             ) {
                 return@launch
@@ -1723,6 +2033,11 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
         val attachment = screenContextAttachment ?: return
         PickupCodeSettings.ensureLoaded(applicationContext)
         if (PickupCodeSettings.localOcrOnly) {
+            // 纯本地识别是严格离线链路：端侧 OCR 被关闭时没有模型可回退，直接给出明确失败卡。
+            if (!TraditionalOcrSettings.isEnabledFor(applicationContext, TraditionalOcrScene.PICKUP_CODE)) {
+                submitPickupPresetOcrDisabled()
+                return
+            }
             submitPickupPresetPureLocal(attachment)
             return
         }
@@ -1772,6 +2087,26 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
     }
 
     /**
+     * 「纯本地识别」遇到端侧 OCR 关闭：严格离线链路没有模型可回退，直接注入失败卡并说明原因。
+     * 屏幕上下文按 submitPrompt 同款口径消费，不额外发起 run。
+     */
+    private fun submitPickupPresetOcrDisabled() {
+        clearPickupFeedback()
+        screenContextAttachment = null
+        uiState = uiState.copy(
+            screenContext = EtaScreenContextStateReducer.consume(),
+            messages = uiState.messages + ToolActivityMessageUi(
+                id = "pickup-ocr-${UUID.randomUUID()}",
+                toolName = AgentPickupCodeToolCatalog.PICKUP_CODE,
+                status = ToolActivityStatusUi.Failed,
+                argumentsSummary = getString(R.string.pickup_ocr_card_done),
+                resultSummary = getString(R.string.pickup_ocr_card_none),
+                resultDetail = getString(R.string.pickup_ocr_card_disabled),
+            ),
+        )
+    }
+
+    /**
      * 纯本地识别（严格离线）：对话流先注入一张 `pickup_code` 工具卡（Running 态 =
      * 官方 LoadingIndicator「本地识别中」），OCR + 去重入库 + 提醒全部本地完成后把
      * 同一张卡原位收尾（Success 对勾 + 结果摘要/明细，或 Failed 叉 + 未识别提示）。
@@ -1784,6 +2119,9 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
      */
     private fun submitPickupPresetPureLocal(attachment: EtaScreenContextAttachment) {
         val cardId = "pickup-ocr-${UUID.randomUUID()}"
+        // 入口截图只在这一帧内存里：卡片收尾时要留给「识别有误」做反馈附件。
+        val screenshotReference = attachment.image.reference
+        clearPickupFeedback()
         screenContextAttachment = null
         uiState = uiState.copy(
             screenContext = EtaScreenContextStateReducer.consume(),
@@ -1863,7 +2201,26 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                     // 收尾同时换掉卡片标题：argumentsSummary 是卡头 title（ChatMessageItem
                     // 3785 行口径），停在「正在识别…」会与终态正文自相矛盾。
                     val finishedTitle = getString(R.string.pickup_ocr_card_done)
+                    // 反馈素材按本轮 draft 采集：识别成功、全部重复、未识别/异常都可回看截图。
+                    // 窗口已拆时只更新卡片状态，不保留截图 data URL（OCR 可能在关窗后才收尾）。
+                    val panelAlive = windowView != null
+                    if (panelAlive) {
+                        pickupFeedback = EtaPickupFeedback(
+                            cardId = cardId,
+                            recognizedLines = drafts.map { draft ->
+                                listOfNotNull(
+                                    draft.code,
+                                    draft.orderType,
+                                    draft.brandName?.takeIf { it.isNotBlank() },
+                                    draft.pickupLocation?.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                            },
+                            rawText = drafts.firstOrNull()?.fullText,
+                            screenshotReference = screenshotReference,
+                        )
+                    }
                     uiState = uiState.copy(
+                        pickupFeedbackCardId = cardId.takeIf { panelAlive },
                         messages = uiState.messages.map { message ->
                             if (message !is ToolActivityMessageUi || message.id != cardId) {
                                 message
@@ -1909,7 +2266,17 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
                         "message=${error.message.orEmpty().take(200)}",
                 )
                 withContext(Dispatchers.Main.immediate) {
+                    val panelAlive = windowView != null
+                    if (panelAlive) {
+                        pickupFeedback = EtaPickupFeedback(
+                            cardId = cardId,
+                            recognizedLines = emptyList(),
+                            rawText = null,
+                            screenshotReference = screenshotReference,
+                        )
+                    }
                     uiState = uiState.copy(
+                        pickupFeedbackCardId = cardId.takeIf { panelAlive },
                         messages = uiState.messages.map { message ->
                             if (message !is ToolActivityMessageUi || message.id != cardId) {
                                 message
@@ -1960,6 +2327,8 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
     }
 
     private fun removeWindow(onComplete: ((Boolean) -> Unit)? = null) {
+        // 入口截图存在内存里：任何拆窗路径都先释放反馈素材，避免迟到的预填把图带回来。
+        clearPickupFeedback()
         // 浮窗是语音条唯一的可见承载：任何一条拆窗路径（用户关闭 dismissAndStop / 让位前台
         // 操作 hideForForegroundOperation / 重复唤起重整入口 showEntry / 服务销毁 onDestroy）
         // 都必须连带结束语音。否则浮窗不可见后麦克风继续被占用，且没有任何 UI 能停掉它——
@@ -2111,6 +2480,10 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
 
         /** 「记取餐码」预设本地 OCR 的有界等待：含首次模型加载，超时即走模型视觉兜底。 */
         private const val PICKUP_OCR_TIMEOUT_MS = 6_000L
+        /** 翻译屏幕本地 OCR 的最短可用文字：低于该长度视为没读到有效内容，回退视觉识别模型。 */
+        private const val TRANSLATE_LOCAL_OCR_MIN_CHARS = 4
+        /** 整理屏幕内容本地 OCR 的最短可用文字：太低说明屏幕以图形为主，保留截图给模型。 */
+        private const val ORGANIZE_LOCAL_OCR_MIN_CHARS = 12
         /** 唤醒截图临时文件的保留时长：覆盖浮窗关闭后 run 在 Runtime 继续执行的时间。 */
         private const val ENTRY_SCREEN_FILE_TTL_MS = 60 * 60 * 1000L
         private val mainHandler = Handler(Looper.getMainLooper())
@@ -2159,11 +2532,27 @@ internal class EtaAssistantOverlayService : Service(), LifecycleOwner, SavedStat
             }
         }
 
-        fun show(context: Context) {
-            context.applicationContext.startService(
-                Intent(context.applicationContext, EtaAssistantOverlayService::class.java)
-                    .setAction(ACTION_SHOW),
-            )
+        /**
+         * 请求主进程拉起入口浮窗。
+         *
+         * @return false 表示 `startService` 被系统拒绝（典型是应用在后台时的启动限制）。
+         * 调用方必须自行兜底或给出可见反馈，不能把「没抛异常」当成浮窗一定出现。
+         */
+        fun show(context: Context): Boolean {
+            // 调用方是系统会话进程：应用整体在后台时 startService 可能被后台启动限制拦下。
+            // 不能让它把 :voice_session 进程带崩——至少留下可诊断的日志，会话侧照常收尾。
+            return runCatching {
+                val started = context.applicationContext.startService(
+                    Intent(context.applicationContext, EtaAssistantOverlayService::class.java)
+                        .setAction(ACTION_SHOW),
+                )
+                // 服务不存在时系统返回 null；不能把「没有抛异常」当成浮窗一定出现。
+                started != null
+            }.onFailure { throwable ->
+                AndroidAgentLogger.warnThrottled("eta_assistant_overlay_start_failed") {
+                    "Eta assistant overlay start failed, type=${throwable.javaClass.simpleName}"
+                }
+            }.getOrDefault(false)
         }
 
         fun dismiss(context: Context) {

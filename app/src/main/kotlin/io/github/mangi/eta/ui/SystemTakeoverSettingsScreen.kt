@@ -4,16 +4,20 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.Uri
 import android.provider.Settings
 import android.service.voice.VoiceInteractionService
 import android.widget.Toast
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Inventory
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
@@ -38,11 +42,13 @@ import io.github.mangi.eta.EtaApp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.capture.AssistantScreenshotBackend
 import io.github.mangi.eta.agent.capture.AssistantScreenshotCapture
+import io.github.mangi.eta.agent.live.MiuiIslandFocus
 import io.github.mangi.eta.agent.voice.EtaScreenSmartRankingSettings
 import io.github.mangi.eta.agent.voice.EtaVoiceInteractionService
 import io.github.mangi.eta.config.AssistantEntryMode
 import io.github.mangi.eta.config.PowerAssistantTarget
 import io.github.mangi.eta.config.Prefs
+import io.github.mangi.eta.core.ModuleConfig
 import io.github.mangi.eta.systemizer.GoogleAppSystemizerInstaller
 import io.github.mangi.eta.systemizer.RootManager
 import io.github.mangi.eta.systemizer.SystemizerInstallResult
@@ -90,6 +96,8 @@ internal fun SystemTakeoverSettingsScreen(
     var hasUsedSystemizer by remember { mutableStateOf(enhancementHistory.hasUsedSystemizer) }
     var showSystemizerDialog by remember { mutableStateOf(false) }
     var installingSystemizer by remember { mutableStateOf(false) }
+    // 本次会话内已成功装过模块、只等重启：给行尾一个明确落点，避免装完看不出结果。
+    var systemizerInstalled by remember { mutableStateOf(false) }
 
     // prefs 绑定到 XposedService：service 到达时切换到 RemotePreferences（跨进程提交到
     // LSPosed 数据库）；未就绪时保持 null，UI 禁止修改。
@@ -121,12 +129,22 @@ internal fun SystemTakeoverSettingsScreen(
     var etaAssistantActive by remember {
         mutableStateOf(StreamPerformanceDiagnostics.measure("settings.permission.assistant.initial") { isEtaAssistantActive(context) })
     }
+    // 悬浮窗是系统助手唤起的唯一承载：权限缺失时唤醒服务只会停掉自己（后台通知提示），
+    // 用户看到的就是「长按没反应」。和默认助理状态一起在 ON_RESUME 刷新。
+    var overlayPermissionGranted by remember {
+        mutableStateOf(StreamPerformanceDiagnostics.measure("settings.permission.overlay.initial") { Settings.canDrawOverlays(context) })
+    }
+    // 超级小爱的「长按电源键唤醒」开关存在它自己的私有存储里，Eta 作为普通应用读不到，
+    // 且关闭时电源键事件根本不会派发到可 Hook 的系统层。这里只能在 HyperOS 设备上提示用户自查。
+    val isXiaomiDevice = remember { MiuiIslandFocus.isXiaomiDevice() }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 etaAssistantActive =
                     StreamPerformanceDiagnostics.measure("settings.permission.assistant.resume") { isEtaAssistantActive(context) }
+                overlayPermissionGranted =
+                    StreamPerformanceDiagnostics.measure("settings.permission.overlay.resume") { Settings.canDrawOverlays(context) }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -138,6 +156,42 @@ internal fun SystemTakeoverSettingsScreen(
         }.isFailure
         if (failed) {
             Toast.makeText(context, context.getString(R.string.settings_open_assistant_failed), Toast.LENGTH_SHORT).show()
+        }
+    }
+    val openOverlayPermissionSettings: () -> Unit = {
+        val failed = runCatching {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}"),
+                ),
+            )
+        }.isFailure
+        if (failed) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.settings_open_overlay_permission_failed),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+    // 小爱没有公开的「电源键唤醒」设置入口，先落到它的应用详情页让用户自行进入设置；
+    // 类名未在本仓取证，不凭猜测直接拉起内部 Activity。
+    val openXiaoAiSettings: () -> Unit = {
+        val failed = runCatching {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${ModuleConfig.XIAOAI_PACKAGE}"),
+                ),
+            )
+        }.isFailure
+        if (failed) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.settings_open_xiaoai_settings_failed),
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 
@@ -266,6 +320,44 @@ internal fun SystemTakeoverSettingsScreen(
                         )
                     },
                     onClick = openAssistantSettings,
+                )
+            }
+
+            row {
+                // 唤醒链路检查：默认助理决定长按是否路由到 Eta，悬浮窗权限决定会话起来后
+                // 能否画出界面。HyperOS 上还有第三道门：超级小爱自己的「长按电源键唤醒」
+                // 开关关闭时事件根本不会派发到系统层，前两项都正常也唤不醒。该开关读不到，
+                // 只能在小米/HyperOS 设备上提示用户自查并给出小爱应用详情页入口。
+                EtaClickableRow(
+                    title = stringResource(R.string.settings_assistant_wake_check_title),
+                    summary = stringResource(
+                        when {
+                            !etaAssistantActive && !overlayPermissionGranted ->
+                                R.string.settings_assistant_wake_check_both_missing
+                            !etaAssistantActive ->
+                                R.string.settings_assistant_wake_check_assistant_missing
+                            !overlayPermissionGranted ->
+                                R.string.settings_assistant_wake_check_overlay_missing
+                            isXiaomiDevice ->
+                                R.string.settings_assistant_wake_check_xiaoai_hint
+                            else -> R.string.settings_assistant_wake_check_ok
+                        },
+                    ),
+                    leading = {
+                        PreferenceIcon(icon = Icons.Rounded.Bolt)
+                    },
+                    onClick = {
+                        when {
+                            !overlayPermissionGranted -> openOverlayPermissionSettings()
+                            !etaAssistantActive -> openAssistantSettings()
+                            isXiaomiDevice -> openXiaoAiSettings()
+                            else -> Toast.makeText(
+                                context,
+                                context.getString(R.string.settings_assistant_wake_check_ok),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
                 )
             }
 
@@ -411,6 +503,10 @@ internal fun SystemTakeoverSettingsScreen(
                     EtaClickableRow(
                         title = stringResource(R.string.assistant_screenshot_shizuku_grant_title),
                         summary = stringResource(R.string.assistant_screenshot_shizuku_grant_summary),
+                        // 同组其余行都有行首图标，这里补「授权」语义的 Key，避免整组断档。
+                        leading = {
+                            PreferenceIcon(icon = Icons.Rounded.Key)
+                        },
                         onClick = { requestShizuku() },
                     )
                 }
@@ -428,6 +524,11 @@ internal fun SystemTakeoverSettingsScreen(
                     },
                     summary = stringResource(R.string.assistant_screen_preset_ranking_summary),
                     summaryOff = stringResource(R.string.assistant_screen_preset_ranking_summary_off),
+                    // 行首图标：与同组其余行共用 PreferenceIcon 槽，
+                    // 排序语义取官方自动镜像的 Sort（Icons.Rounded.Sort 已废弃别名）。
+                    leading = {
+                        PreferenceIcon(icon = Icons.AutoMirrored.Rounded.Sort)
+                    },
                 )
             }
         }
@@ -486,6 +587,7 @@ internal fun SystemTakeoverSettingsScreen(
                         summary = when {
                             installingSystemizer -> stringResource(R.string.status_processing)
                             !capabilities.root.isGranted -> stringResource(R.string.capability_root_required)
+                            systemizerInstalled -> stringResource(R.string.systemizer_installed)
                             else -> null
                         },
                         enabled = !installingSystemizer,
@@ -546,8 +648,6 @@ internal fun SystemTakeoverSettingsScreen(
                 onNavigate(AppRoute.SystemEnhance)
                 return@SystemizerConfirmDialog
             }
-            enhancementHistory.recordSystemizerUse()
-            hasUsedSystemizer = true
             showSystemizerDialog = false
             installingSystemizer = true
             coroutineScope.launch {
@@ -555,6 +655,13 @@ internal fun SystemTakeoverSettingsScreen(
                     GoogleAppSystemizerInstaller(context.applicationContext).install()
                 }
                 installingSystemizer = false
+                // 「用过系统化」只在真正装成功后才记：失败也记会让这一行对没 root 的用户永久可见，
+                // 掩盖「其实没装上」这件事。
+                if (result is SystemizerInstallResult.InstalledRebootRequired) {
+                    enhancementHistory.recordSystemizerUse()
+                    hasUsedSystemizer = true
+                    systemizerInstalled = true
+                }
                 Toast.makeText(
                     context.applicationContext,
                     result.toToastMessage(context),
@@ -622,6 +729,8 @@ private fun SystemizerInstallResult.toToastMessage(context: Context): String =
         SystemizerInstallResult.GoogleAppMissing -> context.getString(R.string.systemizer_google_missing)
         SystemizerInstallResult.UnsupportedRootManager -> context.getString(R.string.systemizer_root_manager_missing)
         SystemizerInstallResult.KernelSuMetamoduleMissing -> context.getString(R.string.systemizer_metamodule_missing)
+        SystemizerInstallResult.KernelSuMetamoduleUnusable -> context.getString(R.string.systemizer_metamodule_unusable)
+        SystemizerInstallResult.PrivappAllowlistMissing -> context.getString(R.string.systemizer_privapp_allowlist_missing)
         is SystemizerInstallResult.RootPermissionUnavailable -> when (rootManager) {
             RootManager.KERNEL_SU -> context.getString(R.string.systemizer_grant_kernelsu)
             RootManager.MAGISK -> context.getString(R.string.systemizer_grant_magisk)
@@ -629,9 +738,19 @@ private fun SystemizerInstallResult.toToastMessage(context: Context): String =
         }
         is SystemizerInstallResult.InstalledRebootRequired -> context.getString(R.string.systemizer_installed)
         is SystemizerInstallResult.Failed -> commandOutput
-            .lineSequence()
-            .map { it.trim() }
-            .lastOrNull { it.isNotEmpty() }
+            .lastMeaningfulLine()
             ?.let { "$message：$it" }
             ?: message
     }
+
+/**
+ * 取最后一行有实际内容的输出。
+ *
+ * root 管理器失败时会打印带框线的提示（例如 KernelSU 拦截安装时末尾是
+ * `└─────────┘`），直接取「最后一个非空行」会把 Toast 变成一串横线。
+ * 这里要求行内至少有一个字母或数字（含中日韩文字），把纯装饰行滤掉。
+ */
+private fun String.lastMeaningfulLine(): String? =
+    lineSequence()
+        .map { it.trim() }
+        .lastOrNull { line -> line.any { it.isLetterOrDigit() } }

@@ -4,6 +4,8 @@
     <string name="credits_entry_eta_upstream">The upstream project this fork is based on.</string>
     <string name="credits_entry_y248">Reference repository: many practical features come from this branch.</string>
     <string name="credits_entry_number444">Reference fork and the source of the Xiaomi Super Island support: the official miui.focus param_v2 protocol, the dual-channel island-expansion mechanism (first-post-only expansion, 8-second auto-dismiss), and its on-device measurement notes.</string>
+    <string name="credits_entry_subwayisland">Reference for the targeted bypass of SystemUI focus-notification permission and whitelist signature checks, plus plugin ClassLoader re-installation (MIT).</string>
+    <string name="credits_entry_dsha_island">Reference for the canShowFocus / checkSignatures bypass points and the target-package plus short-window approach (MIT).</string>
     <string name="credits_entry_liyunkkk">Reference fork and the source of the Dynamic-Island thought stream: streaming thinking/output previews, semantic tool labels, and the notification chronometer.</string>
     <string name="credits_entry_natumragnag">Reference fork and the source of the Xiaomi host bridges: the HyperOS 4 UIAgent tool bridge, the internal ToolsBridge, and the vision / external-agent services.</string>
     <string name="credits_entry_yooma1">Reference fork and the source of Mijia direct-control support: the Mijia cloud client (OAuth2 login / device sync / property read-write / actions), MIoT spec parsing, and Chinese voice matching were ported as-is, with the mijia_control tool catalog adopted unchanged; the settings UI follows this repo\'s own M3 style.</string>
@@ -21,6 +23,8 @@
     <string name="credits_entry_libxposed">Modern Xposed API.</string>
     <string name="credits_entry_miuix">Navigation-only page-transition library: the NavDisplay container provides stack transitions and system display-corner adaptation; the UI components themselves are Material Design 3 Expressive, not miuix widgets.</string>
     <string name="credits_entry_markdown">Markdown rendering library for chat messages and overlay content, with Compose multiplatform rendering and Material 3 styling.</string>
+    <string name="credits_entry_ratex">Native LaTeX layout engine for chat formulas, bundled with its Android native library (MIT).</string>
+    <string name="credits_entry_katex_fonts">Bundled KaTeX font assets used by the formula renderer (SIL Open Font License 1.1).</string>
     <string name="credits_entry_zafiro">Style reference for the user chat bubbles. Its bubble design closely resembles the sample bubbles in Google Material Design 3 Expressive, so it was adopted and adapted for this project.</string>
     <string name="credits_entry_m3">The official Google Material Design 3 Expressive site. This app\'s design language and visual style reference its examples and specifications.</string>
     <string name="credits_entry_kernelsu">Design reference for the app\'s Appearance &amp; theme settings sub-pages.</string>

@@ -1,11 +1,15 @@
 package io.github.mangi.eta.core
 
+import io.github.mangi.eta.BuildConfig
+
 internal object ModuleConfig {
     const val TAG = "Eta"
     const val HOT_PATH_LOG_WINDOW_MS = 60_000L
 
     const val GOOGLE_PACKAGE = "com.google.android.googlequicksearchbox"
-    const val ETA_PACKAGE = "io.github.mangi.eta"
+    // 「我自己这个已安装应用」的身份绑 applicationId，不是 namespace：
+    // 组件串会写进 Settings.Secure / createPackageContext / am start，系统按安装包名解析。
+    const val ETA_PACKAGE = BuildConfig.APPLICATION_ID
     const val BREENO_PACKAGE = "com.heytap.speechassist"
     const val COLOROS_MEMORY_PACKAGE = "com.oplus.aimemory"
     const val XIAOAI_PACKAGE = "com.miui.voiceassist"
@@ -18,6 +22,12 @@ internal object ModuleConfig {
         "$GOOGLE_PACKAGE/com.google.android.voiceinteraction.GsaVoiceInteractionService"
     const val ETA_VOICE_INTERACTION_COMPONENT =
         "$ETA_PACKAGE/io.github.mangi.eta.agent.voice.EtaVoiceInteractionService"
+    /** 电源键入口：透明桥 Activity，先取得前台身份再拉起入口服务（服务自行分流应用内响应/浮窗）。 */
+    const val ETA_VOICE_ASSIST_ACTIVITY =
+        "$ETA_PACKAGE/io.github.mangi.eta.agent.voice.EtaVoiceAssistActivity"
+    /** 桥 Activity 跳过会话请求、直接从自身上下文启动入口服务。 */
+    const val ETA_ASSIST_SKIP_SESSION_EXTRA =
+        "io.github.mangi.eta.agent.voice.EXTRA_SKIP_SESSION"
     const val ASSISTANT_ROLE = "android.app.role.ASSISTANT"
     const val SECURE_ASSISTANT = "assistant"
     const val SECURE_VOICE_INTERACTION_SERVICE = "voice_interaction_service"

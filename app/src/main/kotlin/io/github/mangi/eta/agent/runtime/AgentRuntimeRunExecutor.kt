@@ -10,6 +10,7 @@ import io.github.mangi.eta.config.InteractiveModePreference
 import io.github.mangi.eta.agent.delegation.*
 import io.github.mangi.eta.agent.decision.AgentDecisionMismatch
 import io.github.mangi.eta.agent.decision.AgentDecisionRouter
+import io.github.mangi.eta.agent.device.RootAccess
 import io.github.mangi.eta.agent.browser.ChildBrowserSession
 import io.github.mangi.eta.agent.dispatch.AgentDispatchPayload
 import io.github.mangi.eta.agent.dispatch.AgentDispatchRuntime
@@ -18,6 +19,7 @@ import io.github.mangi.eta.agent.model.AgentDispatchToolCatalog
 import io.github.mangi.eta.agent.model.AgentScreenIntent
 import io.github.mangi.eta.agent.model.AgentToolCatalog
 import io.github.mangi.eta.agent.model.AgentToolGroups
+import io.github.mangi.eta.agent.model.AgentTranslateTool
 import io.github.mangi.eta.agent.model.XiaomiHostToolCatalog
 import io.github.mangi.eta.agent.model.XiaomiUiAgentToolCatalog
 import io.github.mangi.eta.agent.xiaomi.XiaomiToolsBridgeProtocol
@@ -36,6 +38,7 @@ import io.github.mangi.eta.agent.mijia.AgentMijiaToolCatalog
 import io.github.mangi.eta.agent.overlay.AgentOverlayVisibilityPolicy
 import io.github.mangi.eta.agent.skill.SkillCompatibilityChecker
 import io.github.mangi.eta.agent.skill.SkillContext
+import io.github.mangi.eta.agent.skill.SelfImprovementRecorder
 import io.github.mangi.eta.agent.skill.SkillRuntime
 import io.github.mangi.eta.agent.skill.PublicGitHubSkillSource
 import io.github.mangi.eta.agent.tool.AgentLocalTools
@@ -122,6 +125,16 @@ internal class AgentRuntimeRunExecutor(
             assistantTools, AssistantToolSwitches.PERSONAL, request.config.personalTools)
         val allowScreen = AssistantToolSwitches.allows(
             assistantTools, AssistantToolSwitches.SCREEN, request.config.screenTools)
+        if (allowTerminal || allowDevice) {
+            // 能力目录和工具硬闸门都必须看到同一次 Root 复检结果。
+            runController.throwIfCancelled()
+            val rootProbeSettled = RootAccess.awaitOrRetryIfPreviouslyGranted(appContext)
+            // 探测超过有界等待时，本轮能力目录按未授权冻结；后台探测可继续，下一次工具门禁再复检。
+            if (!rootProbeSettled && !RootAccess.isGranted) {
+                AndroidAgentLogger.warn("Agent root probe outcome=pending action=continue_without_root")
+            }
+            runController.throwIfCancelled()
+        }
         // 小米入口工具：只有带 replyTo 反向通道且入口探测到工具的 run 才参与下发与路由。
         // 三档风险映射对齐 AgentDeviceToolCatalog：direct/action=设备工具，read=个人数据。
         val enabledEntryTools = if (entryToolTarget == null) {
@@ -168,7 +181,16 @@ internal class AgentRuntimeRunExecutor(
                     .filter { it.installed && it.id in enabledSkillIds }
                     .filter { SkillCompatibilityChecker.evaluate(it).available })
             unownedSkillRoot = runSkillsRoot
-            val skillContext = SkillContext(installedSkills = runSkillEntries)
+            // 自进化记录器：只有本 run 真的启用了 self-improving-agent 才存在，
+            // 负责把失败回执落盘到技能数据目录，并给提示侧提供最近若干条摘录。
+            val selfImprovement = SelfImprovementRecorder.forRun(
+                runSkillsRoot = runSkillsRoot,
+                enabledSkillIds = runSkillEntries.mapTo(mutableSetOf()) { it.id },
+            )
+            val skillContext = SkillContext(
+                installedSkills = runSkillEntries,
+                selfImprovementLearnings = selfImprovement?.learningsExcerpt().orEmpty(),
+            )
             val memoryEnabled = AgentMemoryRepository.isEnabled(assistant.id)
             // 调度工具是调度台身份的专属能力：闸门在身份，不在全局开关。
             val dispatchEnabled = assistant.id == io.github.mangi.eta.data.model.AssistantPrompt.DISPATCHER_ID
@@ -218,9 +240,8 @@ internal class AgentRuntimeRunExecutor(
             }
             // 渐进加载模式在会话首个 run 锁定（对齐 ZCode「新建会话生效，当前会话保持」），
             // 压缩边界例外：见下面 onEvent 里的 unlockToolLoadingModeAtCompaction。
-            // search = 延迟组 + tools_search 命中解锁；group = 仅 tools_use_group 整组打开；
-            // off = 发送完整工具目录。三档的布尔量一一对应：fullCatalog = off、
-            // searchEnabled = search、suffix（转发 + 原生组集合）= 非 off。
+            // search = 延迟组 + tools_search 命中解锁；off = 发送完整工具目录。
+            // 两个布尔量一一对应：fullCatalog = off、suffix（转发 + 原生组集合）= 非 off。
             val toolLoadingMode = runCatching {
                 Prefs.resolveToolLoadingMode(request.effectiveModelSessionId)
             }.getOrDefault(Prefs.Keys.TOOL_LOADING_MODE_SEARCH)
@@ -229,7 +250,11 @@ internal class AgentRuntimeRunExecutor(
             // 显式快捷功能预设优先；命中关键词时要求个人数据开关开着，且日历读写权限或 root
             // 至少有一个可用，否则不预热（避免绕过开关/权限，也避免下发空目录）。
             val voicePreset = AgentVoiceToolPresets.resolve(request.toolPreset)
-            val calendarIntentHit = voicePreset == null && AgentCalendarIntent.matches(request.prompt)
+            // 课表 MCP / 文件 / 网页等跨源任务不走日程预设：预设只下发日程读写工具，
+            // 会把模型需要的其它工具整块裁掉（真实日志里模型只能拿截图猜日期）。
+            val calendarIntentHit = voicePreset == null &&
+                AgentCalendarIntent.matches(request.prompt) &&
+                !AgentCalendarIntent.requiresExternalTools(request.prompt)
             val calendarGroupUsable = calendarIntentHit && allowPersonal && runCatching {
                 AgentToolCapabilities.capture(appContext)
             }.getOrNull()?.let { it.rootAvailable || it.calendarReadable || it.calendarWritable } == true
@@ -260,10 +285,9 @@ internal class AgentRuntimeRunExecutor(
             // 命中日程但目录实际为空（工具被单独禁用等）时安全退化回普通对话；
             // 纯对话预设（翻译/整理）保持零工具，不退化。
             val presetFallbackWhenEmpty = voicePreset?.injectCurrentTime == true || calendarGroupUsable
-            // 这里只表达会话档位；预设运行时由目录层按 preset 非空自行关闭 tools_search。
+            // tools_search 随渐进档常驻，预设运行时由目录层按 preset 非空自行关闭。
             // 这样命中日程但目录为空退化回普通对话时，仍保留原有的搜索能力。
-            val toolLoadingSearchEnabled = toolLoadingMode == Prefs.Keys.TOOL_LOADING_MODE_SEARCH
-            // 缓存优先转发：search/group 档延迟组工具都经固定入口 tool_call 转发，
+            // 缓存优先转发：渐进档延迟组工具都经固定入口 tool_call 转发，
             // 目录在会话内（原生组集合冻结的意义上）字节恒定；off 档保持全量原生 schema。
             // preset 运行不参与：模型侧 suffixMode 按 presetToolNames 排除（中途退化回
             // 普通对话时也保持 false），这里同步排除，两侧的目录与回执语义逐项一致。
@@ -281,10 +305,10 @@ internal class AgentRuntimeRunExecutor(
             // tools_search 的评分语料：目录重建时填入内置工具描述，MCP 描述在快照就绪后并入。
             val toolSearchIndex = java.util.concurrent.ConcurrentHashMap<String, String>()
             if (mcpProjection != null) toolSearchIndex.putAll(mcpSnapshot.toolDescriptions())
-            // 缓存优先转发（search/group 档）：tool_call 壳会落到 AgentLocalTools，而外层
+            // 缓存优先转发（渐进档）：tool_call 壳会落到 AgentLocalTools，而外层
             // 路由按工具名分派、够不到 MCP 执行器，因此必须把它与 schema 渲染一起注入，
-            // 转发才能在按真实 schema 校验后把调用交给它。
-            val mcpExecutor = McpToolExecutor(mcpSnapshot)
+            // 转发才能在按真实 schema 校验后把调用交给它。执行器在
+            // smartReviewForRun 就绪后创建，见下方。
             // 手机操作权按 run 登记：状态变化经 GuiControlChanged 投送给服务，run 结束即释放。
             guiRun = guiControl.openRun(request.runId, runController) { status ->
                 acceptEvent(session, AgentEvent.GuiControlChanged(status), archivedEvents, entrySurfaceGuard, checkpointRecorder)
@@ -316,11 +340,34 @@ internal class AgentRuntimeRunExecutor(
                         sessionId = request.effectiveModelSessionId,
                     )
                 }
+            // MCP 执行器：路由层直接分派 mcp_* 调用，不经过 AgentLocalTools 的确认闸门，
+            // 因此在创建时就把危险确认注入进去；智能审查档复用同一份 run 级裁决闭包。
+            val mcpExecutor = McpToolExecutor(
+                mcpSnapshot,
+                confirmDangerousOperation = { tool, argumentsJson ->
+                    AgentDangerousOperationPolicy.decisionForMcp(
+                        toolName = tool.modelName,
+                        argumentsJson = argumentsJson,
+                        readOnlyHint = tool.definition.readOnlyHint,
+                        destructiveHint = tool.definition.destructiveHint,
+                        runId = request.runId,
+                        conversationId = request.effectiveModelSessionId,
+                        review = smartReviewForRun,
+                    )
+                },
+            )
             // 唤醒截图兜底：助手弹窗 run、消息无附图、屏幕开关打开，且入口进程确实把
             // 「已采集但未附图」的截图落盘传来。只有满足这些条件才把工具与文件交给执行器。
             val popupRun = request.handoff?.source == AgentRuntimeWire.ETA_VOICE_HANDOFF_SOURCE
             val entryScreenFallback = popupRun && !presetRun && request.images.isEmpty() && allowScreen &&
                 request.config.screenTools && request.entryScreenImagePath.isNotBlank()
+            // 跨 run 恢复已打开的组：目录侧（AgentModelClient）会按历史回执补回组索引，
+            // 执行侧必须同步，否则 tool_call 转发仍会报 TOOL_GROUP_NOT_LOADED。
+            // 组状态本来只在 run 内有效，这里只恢复历史里确实打开过的组。
+            val recoveredOpenedGroups = AgentModelClient.openedGroupsFromHistory(
+                history = request.history,
+                mcpProjection = mcpProjection,
+            )
             val executor = AgentLocalTools(
                 context = appContext, logger = AndroidAgentLogger, browserRunId = request.runId,
                 guiControl = guiRun,
@@ -328,6 +375,14 @@ internal class AgentRuntimeRunExecutor(
                     it.source == AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE
                 }?.let { AgentUiHandoffPayload.from(it.payload).conversationId }.orEmpty(),
                 agentConversationId = request.effectiveModelSessionId,
+                // 对话内翻译：与语音浮窗「翻译屏幕」共用同一份翻译模型配置，
+                // 配置解析在首次调用时进行（未配置时工具返回明确报错，不阻塞目录）。
+                translateExecutor = AgentTranslateTool(
+                    context = appContext,
+                    main = request.config,
+                    controller = runController,
+                    sessionId = request.effectiveModelSessionId,
+                ).let { tool -> { text, target, image -> tool.translate(text, target, image) } },
                 // 前置判断漏判时的后置兜底：模型调用 view_entry_screenshot 时读取入口
                 // 已落盘的唤醒截图，直接作为工具结果图片返回，不重新截屏。
                 entryScreenImageProvider = if (entryScreenFallback) {
@@ -363,6 +418,7 @@ internal class AgentRuntimeRunExecutor(
                 // 目录发原生 schema、执行器却按转发出回执（含中途退化回普通对话的路径——
                 // 模型侧的 suffixMode 用原始 presetToolNames 判定，同样保持 false）。
                 groupToolsViaCall = toolLoadingSuffixMode && !presetRun,
+                initiallyOpenedToolGroups = recoveredOpenedGroups,
                 frozenSurface = runSurface,
                 chooseSurface = { toolName, toolsClosed ->
                     // 先写会话再等弹窗退场；返回值取自会话，工具侧与会话保持一致。
@@ -436,7 +492,35 @@ internal class AgentRuntimeRunExecutor(
                 mcpToolSchemas = { groupId -> JSONArray().also { mcpSnapshot.appendTools(it, setOf(groupId)) } },
                 mcpToolExecutor = { call -> mcpExecutor.execute(call) },
                 toolSearchDescriptions = { toolSearchIndex },
-                toolSearchEnabled = { toolLoadingSearchEnabled },
+                // 延迟组才需要检索补充词/别名/常驻名单；全量目录下这些元数据没有消费方。
+                toolSearchHints = {
+                    if (mcpProjection != null) mcpSnapshot.toolSearchHints() else emptyMap()
+                },
+                mcpToolAliases = { name ->
+                    if (mcpProjection != null) mcpSnapshot.toolAliases()[name].orEmpty() else emptyList()
+                },
+                mcpAlwaysLoadNames = {
+                    if (mcpProjection != null) {
+                        mcpSnapshot.alwaysLoadTools.mapTo(mutableSetOf()) { it.modelName }
+                    } else {
+                        emptySet()
+                    }
+                },
+                mcpUnavailableServers = {
+                    if (mcpProjection != null) mcpSnapshot.unavailableServers() else emptyMap()
+                },
+                // 会话级原生组：目录侧（AgentModelClient.resolveNativeGroups → AgentToolCatalog 的
+                // nativeGroups）按这份快照把组排除出组索引与 tools_use_group 枚举，执行侧必须读同一份，
+                // 否则 tools_search 仍会返回已常驻的工具、tool_call 会对常驻工具报「组未加载」。
+                // 快照是单槽且按会话 id 校验：被别的会话占掉时读回 null，退回既有行为（不会误判）。
+                // 非渐进档（off / 预设运行）目录不发原生组集合，这里同步给空集。
+                nativeGroupsProvider = {
+                    if (toolLoadingSuffixMode) {
+                        Prefs.nativeGroups(request.effectiveModelSessionId)?.groups.orEmpty()
+                    } else {
+                        emptySet()
+                    }
+                },
             )
             localTools = executor
             unownedSkillRoot = null
@@ -484,7 +568,8 @@ internal class AgentRuntimeRunExecutor(
             // Retain all exact-selection candidates, including explicit unavailable reasons.
             // This never re-resolves a retained child's healthy configuration for continue.
             val ownerKey = SubAgentConfigKey.Conversation(request.effectiveModelSessionId)
-            val childConfig = ConversationSubAgentPreferences().snapshot(ownerKey)
+            // 目录 × 会话稀疏覆盖：catalog 里 enabled 且本会话未隐藏的代理才会下发。
+            val childConfig = ConversationSubAgentPreferences().effective(ownerKey)
             val childCandidates = runBlocking { ChildWorkerConfigResolver.resolve(childSessionId, childConfig, parentConfig = request.config) }
             val childDispatchPlan = ChildTaskOrdinaryDispatchSelection.plan(childCandidates)
             val workspaceEnvironment = LinuxEnvironmentSettingsRepository.current(appContext).wireName
@@ -621,8 +706,11 @@ internal class AgentRuntimeRunExecutor(
                 directTools = allowDevice && request.config.deviceTools,
                 sensitiveActionTools = allowDevice && request.config.deviceTools,
             )
-            // 米家直连：已授权且开关打开时才下发 schema；执行路由在下方委托链。
-            if (runCatching { AgentMijiaToolCatalog.isUsable(appContext) }.getOrDefault(false)) {
+            // 米家直连：已授权、米家开关打开且「设备控制」工具组可用时才下发 schema；
+            // 执行路由在下方委托链。只判米家开关会让关闭设备控制后仍能操作真实设备。
+            if (allowDevice && request.config.deviceTools &&
+                runCatching { AgentMijiaToolCatalog.isUsable(appContext) }.getOrDefault(false)
+            ) {
                 AgentMijiaToolCatalog.appendSchemas(mcpTools, enabled = true)
             }
             val questionCoordinator = AgentQuestionCoordinator(runController) { event ->
@@ -694,12 +782,14 @@ internal class AgentRuntimeRunExecutor(
                             )
                         } else {
                             AgentChildTaskGroups.execute(childSessionId, groupGeneration, call,
-                                currentRunId = request.runId, replacementGeneration = replacementGeneration)
+                                currentRunId = request.runId, replacementGeneration = replacementGeneration,
+                                cancelled = { runController.isCancelled || runController.isPaused || runController.hasPendingImmediateSteering || runController.hasPendingCompact })
                         }
                     } else {
                         // Even with no new coordinator, explicit continue adopts into THIS run.
                         AgentChildTaskGroups.execute(childSessionId, groupGeneration, call,
-                            currentRunId = request.runId, replacementGeneration = replacementGeneration)
+                            currentRunId = request.runId, replacementGeneration = replacementGeneration,
+                            cancelled = { runController.isCancelled || runController.isPaused || runController.hasPendingImmediateSteering || runController.hasPendingCompact })
                     }
                 } else if (call.name in AgentDispatchToolCatalog.TOOL_NAMES) {
                     // 调度台派发族：不进 AgentLocalTools，直接走协调器（只调度、不执行）。
@@ -727,7 +817,34 @@ internal class AgentRuntimeRunExecutor(
                 } else if (call.name in enabledEntryTools && entryExecutor != null) {
                     entryExecutor.execute(call)
                 } else if (call.name == AgentMijiaToolCatalog.MIJIA_CONTROL) {
-                    AgentMijiaToolCatalog.execute(appContext, call.argumentsJson)
+                    // 米家工具不进 AgentLocalTools，危险确认与「设备控制」开关必须在这里补齐；
+                    // 否则关闭设备控制后仍能操作真实设备，且未知工具默认低风险会免确认。
+                    val decision = if (!allowDevice || !request.config.deviceTools) {
+                        ToolExecutionDecision.Reject(
+                            "DEVICE_TOOLS_DISABLED",
+                            "「设备控制」工具组已关闭，本次米家调用未执行",
+                        )
+                    } else {
+                        AgentDangerousOperationPolicy.decision(
+                            call.name,
+                            call.argumentsJson,
+                            runId = request.runId,
+                            conversationId = request.effectiveModelSessionId,
+                            review = smartReviewForRun,
+                        )
+                    }
+                    if (decision is ToolExecutionDecision.Reject) {
+                        AgentModelClient.ToolResult(
+                            org.json.JSONObject()
+                                .put("ok", false)
+                                .put("code", decision.code)
+                                .put("message", decision.message)
+                                .toString(),
+                            sensitive = true,
+                        )
+                    } else {
+                        AgentMijiaToolCatalog.execute(appContext, call.argumentsJson)
+                    }
                 } else if (xiaomiToolsBridgeExecutor != null && call.name in xiaomiToolsBridgeExecutor.toolNames) {
                     xiaomiToolsBridgeExecutor.execute(call)
                 } else if (hostToolExecutor != null && call.name in hostToolExecutor.toolNames) {
@@ -786,6 +903,11 @@ internal class AgentRuntimeRunExecutor(
                 )
             }
             decisionPlanRef.set(decisionPlan)
+            // 决策预开与「唤起即屏幕上下文」同样只改目录侧：把同一批组交给执行器，
+            // 否则缓存优先档里这些组经 tool_call 调用时会被判未加载。
+            executor.acceptPreOpenedToolGroups(
+                decisionPlan?.openedGroups.orEmpty() + screenLookOpenedGroups,
+            )
             // M4：只观测「决策没选、却实际执行」的延迟组；降级/续跑 overlay 内部会自动跳过。
             val decisionMismatch = decisionPlan?.let { plan ->
                 AgentDecisionMismatch.Tracker(plan, request.effectiveModelSessionId, request.runId)
@@ -809,6 +931,8 @@ internal class AgentRuntimeRunExecutor(
                     )
                 }
             }
+            // 失败回执统一过一遍自进化记录器；未启用该技能时保持原执行器，行为不变。
+            val observedToolExecutor = selfImprovement?.decorate(delegatedExecutor) ?: delegatedExecutor
             val completedResponse = AgentModelClient.complete(
                 // 助手级收窄必须同时作用于目录与执行：只收窄执行会让模型看到一批
                 // 调用后必然被拒的工具，白付 schema token 还误导规划。
@@ -837,7 +961,7 @@ internal class AgentRuntimeRunExecutor(
                 // 延迟工具域：tools_use_group 成功后由执行器累积，下一轮重建目录时生效。
                 // 屏幕上下文命中时并上屏幕组：非预设 run 的目录首轮即含 observe_screen。
                 openedToolGroupsProvider = { executor.openedToolGroups() + screenLookOpenedGroups },
-                prompt = promptWithChildHandoff, toolExecutor = delegatedExecutor, images = request.images,
+                prompt = promptWithChildHandoff, toolExecutor = observedToolExecutor, images = request.images,
                 history = request.history, skipHistoryTrimming = true,
                 compactionArchive = io.github.mangi.eta.agent.model.AgentCompactionArchive(appContext.filesDir, request.effectiveModelSessionId),
                 turnId = request.effectiveTurnId, runController = runController,
@@ -847,7 +971,11 @@ internal class AgentRuntimeRunExecutor(
                 dispatchTools = dispatchEnabled,
                 skillContextProvider = {
                     check(AssistantRepository.currentProfile(assistant.id) != null) { "任务所属助手已删除" }
-                    SkillContext(installedSkills = executor.currentSkillEntries())
+                    SkillContext(
+                        installedSkills = executor.currentSkillEntries(),
+                        // 每轮重读：本 run 刚记下的失败下一轮就能在提示里看到。
+                        selfImprovementLearnings = selfImprovement?.learningsExcerpt().orEmpty(),
+                    )
                 },
                 memoryContextProvider = {
                     val current = requireNotNull(AssistantRepository.currentProfile(assistant.id)) { "任务所属助手已删除" }
@@ -861,7 +989,6 @@ internal class AgentRuntimeRunExecutor(
                 mcpProjection = mcpProjection,
                 searchIndex = toolSearchIndex,
                 toolLoadingFullCatalog = toolLoadingFullCatalog,
-                toolLoadingSearchEnabled = toolLoadingSearchEnabled,
                 toolLoadingSuffixMode = toolLoadingSuffixMode,
                 // 自进化配方：每轮重新读取，已启用的配方即时出现在模型工具列表里。
                 // 必须是 provider：模型可能在 run 中途新建配方，固定快照会让它本轮就缺席。

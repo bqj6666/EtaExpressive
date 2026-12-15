@@ -149,6 +149,9 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
             "Agent runtime result work failed: type=${failure.safeLogType()}"
         }
     }
+    // run 存活期间的 CPU 唤醒锁：息屏后仍要继续推进（含无前台服务保护的 Root 回退入口）。
+    // 与常亮窗口共用 updateKeepScreenOn 的判定口径，见 setKeepScreenOn。
+    private val runWakeLock by lazy { AgentRunWakeLock(this) }
     @Volatile private var destroyed = false
     private val pendingStartRequests = linkedMapOf<String, PendingStartRequest>()
     // Main thread only: a stop sent while this run's history payload is still decoding must
@@ -423,9 +426,13 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
         // 代转，Binder.getCallingUid 恒为系统 uid），Messenger 的 uid 白名单只护 bind 面。
         // 本服务仅有的两个 start action 都由本应用组件发起（执行通知卡按钮、进程内
         // keep-alive），统一要求携带进程存活期随机的能力令牌：外部 app 伪造不出带
-        // 当前令牌的 intent（读不到别的进程内存），最多触发 stopSelf，操纵不了运行
-        // 中的 agent。进程重启后令牌更换，旧通知按钮失效属预期（通知随后重建换新）。
+        // 当前令牌的 intent（读不到别的进程内存），也操纵不了运行中的 agent。
+        // 进程重启后令牌更换，旧通知按钮失效属预期（通知随后重建换新）。
         if (intent == null || intent.getStringExtra(EXTRA_START_TOKEN) != startActionToken) {
+            // 非法 start（外部应用伪造 / 进程重启后失效的旧通知按钮）：只回收这一次
+            // start 请求，不碰其它合法 start id。始终回收——外部应用用
+            // startForegroundService 投递时，不尽快结束该 start 会让系统在 5 秒后
+            // 以「未调用 startForeground」直接杀掉进程，连同在跑的会话一起丢。
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -474,27 +481,17 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
     }
 
     override fun onDestroy() {
-        // Losing the presentation/service is not consent to stop children. Keep their snapshots
-        // and pending choices; a replacement service must not receive a deferred global stop.
+        // 服务销毁不等于用户停止：两个服务都跑在主进程，销毁后 run 线程仍在推进、结果照常
+        // 经 persistRunArtifacts 落盘，下一次启动由恢复链路（queryCompletedRuns/checkpoint）接管。
+        // 因此这里只回收呈现层资源，绝不 cancel / terminate 会话；用户显式停止走
+        // stopMainRun / cancelRun 的 requestStop 路径。
         destroyed = true
         if (activeInstance === this) activeInstance = null
-        setKeepScreenOn(false)
+        // 窗口常亮随服务一起撤，但唤醒锁要按 run 是否仍存活重算：服务销毁 ≠ run 结束。
+        updateKeepScreenOn()
         resultWorker.close()
-        val retiring = sessions.snapshot()
-        retiring.forEach { it.signalStop() }
-        // Service destruction also runs on Main. Drain accepted stop work independently of
-        // the lifecycle; neither child coordination nor resource cancellation may block Main.
-        stopWorker.close(retiring.map { session ->
-            {
-                session.controller.cancel()
-                try {
-                    AgentChildRunControl.terminate(session, AgentChildControlPolicy.Reason.USER_CANCEL)
-                } finally {
-                    session.cancel("Agent Runtime 服务已停止")
-                }
-                Unit
-            }
-        })
+        // 已接纳的停止回调必须执行完：close 只封闭新提交，不中断在途清理，也不阻塞 Main。
+        stopWorker.close()
         failPendingStarts("Agent Runtime 服务已停止")
         xiaomiToolsBridgeRemoteCaller.close()
         hostProxies.values.forEach { proxy -> runCatching { proxy.close() } }
@@ -1268,27 +1265,21 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
             if (!sessions.remove(session)) return@post
             updateKeepScreenOn()
             synchronized(supplementsLock) { supplementsByRunId.remove(session.runId) }
-            // 完成横幅先于浮层早退分支发布：后台 run / 副屏 run 不进浮层投影，也要能收到终态通知。
+            // 终态提醒唯一入口（岛优先、横幅兜底，见 AgentCompletionNotifier.notifyTerminal）：
+            // 仍先于浮层早退分支发布——后台 run / 副屏 run 不进浮层投影，也要能收到终态通知。
+            // 与下方浮层终态同口径：错误文案「已停止」即用户主动停止。
+            val terminalKind = when {
+                result.ok -> AgentCompletionNotifier.TerminalKind.COMPLETED
+                result.error == "已停止" -> AgentCompletionNotifier.TerminalKind.STOPPED
+                else -> AgentCompletionNotifier.TerminalKind.FAILED
+            }
             AgentCompletionNotifier.notifyTerminal(
                 this@AgentRuntimeService,
                 conversationId = conversationId,
-                kind = when {
-                    result.ok -> AgentCompletionNotifier.TerminalKind.COMPLETED
-                    // 与下方浮层终态同口径：错误文案「已停止」即用户主动停止。
-                    result.error == "已停止" -> AgentCompletionNotifier.TerminalKind.STOPPED
-                    else -> AgentCompletionNotifier.TerminalKind.FAILED
-                },
-                summary = (if (result.ok) result.content else result.error.orEmpty()).take(60),
+                kind = terminalKind,
+                // 摘要截断已下沉到 notifier（横幅 take(60)、岛取首行），这里交全量。
+                summary = if (result.ok) result.content else result.error.orEmpty(),
             )
-            // 岛终态（小米私有）：成功才上岛展开，失败/停止在执行卡安静收尾（Number444 fork 真机定稿）。
-            if (result.ok) {
-                AgentCompletionNotifier.notifyIslandTerminal(
-                    this@AgentRuntimeService,
-                    AgentCompletionNotifier.TerminalKind.COMPLETED,
-                    conversationId = conversationId,
-                    summary = result.content,
-                )
-            }
             // 思维流随整机 run 收尾一并清空（与 updateRunStatus 的 null 口径一致）。
             if (sessions.activeRunIds().isEmpty()) {
                 streamTracker.reset()
@@ -1784,11 +1775,17 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
     }
 
     private fun updateKeepScreenOn() {
-        setKeepScreenOn(
-            !destroyed && sessions.snapshot().any {
-                !it.isTerminal && !it.controller.isCancelled && !it.controller.isPaused
-            },
-        )
+        val live = hasLiveRun()
+        // 窗口常亮只在服务存活时设置；服务销毁后窗口已经不存在。
+        setKeepScreenOn(!destroyed && live)
+        // CPU 唤醒锁跟随 run 存活而不是服务存活：服务被系统回收后 run 线程仍在主进程推进，
+        // Root 回退入口更没有前台服务保护，息屏时全靠这把锁（见 AgentRunWakeLock）。
+        runWakeLock.setHeld(live)
+    }
+
+    /** 存活口径：未终态、未取消、未暂停——与常亮窗口同一判据。 */
+    private fun hasLiveRun(): Boolean = sessions.snapshot().any {
+        !it.isTerminal && !it.controller.isCancelled && !it.controller.isPaused
     }
 
     private fun setKeepScreenOn(enabled: Boolean) {

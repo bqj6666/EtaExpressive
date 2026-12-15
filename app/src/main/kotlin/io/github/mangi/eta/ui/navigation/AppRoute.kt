@@ -102,6 +102,10 @@ sealed interface AppRoute : NavKey {
     @Serializable
     data object TitleModel : AppRoute
 
+    /** 翻译模型设置页：屏幕翻译与 translate 工具共用。 */
+    @Serializable
+    data object TranslateModel : AppRoute
+
     @Serializable
     data object ErrorReconnectSettings : AppRoute
 
@@ -112,9 +116,12 @@ sealed interface AppRoute : NavKey {
     @Serializable
     data object SubAgents : AppRoute
 
-    /** 子代理预设组详情：组内子代理配置。独立路由才能获得与兄弟页面一致的入栈/出栈转场。 */
+    /** 单个子代理的整屏配置页；sessionScoped 表示编辑本会话覆盖而非全局目录。 */
     @Serializable
-    data class SubAgentPresetDetail(val presetId: String) : AppRoute
+    data class SubAgentDetail(
+        val agentId: String,
+        val sessionScoped: Boolean = false,
+    ) : AppRoute
 
     @Serializable
     data object VoiceModeSettings : AppRoute
@@ -163,6 +170,10 @@ sealed interface AppRoute : NavKey {
     /** MCP 添加服务器整屏子页（表单 + 连接测试），走 NavDisplay 路由转场（RULES §3.3）。 */
     @Serializable
     data object McpServerAdd : AppRoute
+
+    /** MCP 编辑既有服务器整屏子页：与添加共用编辑器，[serverId] 定位要改的记录。 */
+    @Serializable
+    data class McpServerEdit(val serverId: String) : AppRoute
 
     @Serializable
     data class ModelProviderDetail(val providerId: String) : AppRoute
@@ -246,6 +257,10 @@ sealed interface AppRoute : NavKey {
     @Serializable
     data object MobileActionsSettings : AppRoute
 
+    /** 端侧 OCR 模型设置页：内置 PP-OCRv6 Tiny 的总开关与应用场景。 */
+    @Serializable
+    data object TraditionalOcrSettings : AppRoute
+
     /** 端侧设备动作试用页：指令 → 本地函数调用 → 真实执行。 */
     @Serializable
     data object MobileActions : AppRoute
@@ -281,6 +296,18 @@ sealed interface AppRoute : NavKey {
     /** 取餐码记录管理页：未完成列表、通知方式与截图后端设置。 */
     @Serializable
     data object PickupCodes : AppRoute
+
+    /** 取码识别规则总览：反馈入口、文本规则品牌列表、截图定位词入口。 */
+    @Serializable
+    data object PickupRules : AppRoute
+
+    /** 单个取码品牌的模板列表与字段编辑。 */
+    @Serializable
+    data class PickupRuleBrand(val brandId: String) : AppRoute
+
+    /** 截图 OCR 的三组定位词管理。 */
+    @Serializable
+    data object PickupRuleWords : AppRoute
 
     /**
      * 宽屏设置页右栏的兜底空态。

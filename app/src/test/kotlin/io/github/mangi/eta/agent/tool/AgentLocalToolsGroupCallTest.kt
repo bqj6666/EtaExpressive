@@ -5,7 +5,9 @@ import io.github.mangi.eta.agent.model.AgentModelClient
 import io.github.mangi.eta.agent.model.AgentSensitiveToolPolicy
 import io.github.mangi.eta.agent.model.AgentToolGroup
 import io.github.mangi.eta.agent.model.AgentToolGroupCatalog
+import io.github.mangi.eta.agent.model.AgentToolDocsBudget
 import io.github.mangi.eta.agent.model.AgentToolGroups
+import io.github.mangi.eta.agent.model.AgentToolSearchCatalog
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.core.AgentLogger
 import org.json.JSONArray
@@ -53,6 +55,11 @@ class AgentLocalToolsGroupCallTest {
         admission: (String) -> ToolExecutionDecision = { ToolExecutionDecision.Allow },
         mcpSchemas: (String) -> JSONArray = { JSONArray() },
         mcpExecutor: ((AgentModelClient.ToolCall) -> AgentModelClient.ToolResult)? = null,
+        mcpAlwaysLoad: Set<String> = emptySet(),
+        mcpUnavailable: Map<String, String> = emptyMap(),
+        searchDescriptions: Map<String, String> = emptyMap(),
+        openedGroups: Set<String> = emptySet(),
+        nativeGroups: Set<String> = emptySet(),
     ): AgentLocalTools = AgentLocalTools(
         context = RuntimeEnvironment.getApplication() as Context,
         logger = NoOpLogger,
@@ -65,6 +72,11 @@ class AgentLocalToolsGroupCallTest {
         beforeToolExecution = admission,
         mcpToolSchemas = mcpSchemas,
         mcpToolExecutor = mcpExecutor,
+        mcpAlwaysLoadNames = { mcpAlwaysLoad },
+        mcpUnavailableServers = { mcpUnavailable },
+        toolSearchDescriptions = { searchDescriptions },
+        initiallyOpenedToolGroups = openedGroups,
+        nativeGroupsProvider = { nativeGroups },
     )
 
     private fun mcpServer(): AgentToolGroup = AgentToolGroup(
@@ -105,6 +117,18 @@ class AgentLocalToolsGroupCallTest {
             ).content,
         )
 
+    /** 组加载后按工具取参数文档：回执只带该工具一条，避免整组 schema 撞上工具结果上限。 */
+    private fun doc(tools: AgentLocalTools, groupId: String, tool: String): JSONObject =
+        JSONObject(
+            tools.execute(
+                AgentModelClient.ToolCall(
+                    "doc-$tool",
+                    AgentToolGroupCatalog.USE_GROUP,
+                    JSONObject().put("group", groupId).put("tool", tool).toString(),
+                ),
+            ).content,
+        )
+
     private fun forward(tools: AgentLocalTools, name: String, arguments: JSONObject): JSONObject =
         JSONObject(
             tools.execute(
@@ -125,6 +149,29 @@ class AgentLocalToolsGroupCallTest {
                 "错误必须给出可自救的下一步",
                 result.getString("message").contains("tools_use_group(group=terminal)"),
             )
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun aGroupRecoveredFromHistoryIsCallableWithoutOpeningItAgain() {
+        // 跨 run 恢复：目录侧按历史回执把组算作已打开，执行侧种子必须同步，
+        // 否则模型按目录直接 tool_call 会撞上 TOOL_GROUP_NOT_LOADED 又白开一轮。
+        val executed = mutableListOf<String>()
+        val server = mcpServer()
+        val tools = tools(
+            dynamicGroups = listOf(server),
+            openedGroups = setOf(server.id),
+            mcpSchemas = { mcpDemoSchemas() },
+            mcpExecutor = { call ->
+                executed += call.name
+                AgentModelClient.ToolResult("""{"ok":true}""")
+            },
+        )
+        try {
+            val result = forward(tools, "demo_tool", JSONObject().put("q", "x"))
+            assertTrue(result.getBoolean("ok"))
+            assertEquals(listOf("demo_tool"), executed)
         } finally {
             tools.close()
         }
@@ -167,7 +214,7 @@ class AgentLocalToolsGroupCallTest {
         }
     }
 
-    @Test fun groupLoadReceiptCarriesDocsUsageAndImmediateAvailability() {
+    @Test fun groupLoadReceiptCarriesDocsWithinBudgetAndFetchesTheRestOnDemand() {
         val tools = tools()
         try {
             val receipt = open(tools, AgentToolGroups.TERMINAL_GROUP.id)
@@ -178,22 +225,81 @@ class AgentLocalToolsGroupCallTest {
                 AgentToolGroups.groupUsage(AgentToolGroups.TERMINAL_GROUP.id),
                 receipt.getString("usage"),
             )
-            val docs = receipt.getJSONArray("tool_docs")
-            assertTrue("回执必须带参数说明，否则模型无从填 arguments", docs.length() > 0)
             val usable = (0 until receipt.getJSONArray("tools").length())
                 .map { receipt.getJSONArray("tools").getString(it) }
-            for (index in 0 until docs.length()) {
-                val doc = docs.getJSONObject(index)
-                assertTrue(doc.getString("name") in usable)
-                assertTrue(doc.getString("description").isNotEmpty())
-                assertTrue(doc.has("parameters"))
-            }
             assertTrue("stat_file 应可经转发调用", "stat_file" in usable)
-            // 参数说明必须是真实 schema，不是描述性的空壳：转发入口靠它校验 arguments。
-            val statFile = (0 until docs.length()).map { docs.getJSONObject(it) }
-                .first { it.getString("name") == "stat_file" }
+
+            // 组回执按预算带参数文档：放得下就一次给全，放不下的只留名字（docs_omitted）。
+            // 任何情况下都不得超预算——超了会被工具结果上限拦腰截断，截断的 schema 比没有更糟。
+            val receiptDocs = receipt.optJSONArray("tool_docs")
+            val documented = receiptDocs?.let { array ->
+                (0 until array.length()).map { array.getJSONObject(it).getString("name") }
+            }.orEmpty()
+            val omitted = receipt.optJSONArray("docs_omitted")?.let { array ->
+                (0 until array.length()).map { array.getString(it) }
+            }.orEmpty()
+            assertTrue(
+                "回执里的每个可用工具要么带文档，要么列进 docs_omitted",
+                usable.all { it in documented || it in omitted },
+            )
+            if (receiptDocs != null) {
+                assertTrue(
+                    "随回执下发的文档不得超预算",
+                    receiptDocs.toString().length <= AgentToolDocsBudget.MAX_CHARS,
+                )
+            }
+
+            // 按工具取到的必须是真实 schema，且只含这一条，转发入口靠它校验 arguments。
+            val docReceipt = doc(tools, AgentToolGroups.TERMINAL_GROUP.id, "stat_file")
+            assertTrue(docReceipt.getBoolean("ok"))
+            val docs = docReceipt.getJSONArray("tool_docs")
+            assertEquals(1, docs.length())
+            val statFile = docs.getJSONObject(0)
+            assertEquals("stat_file", statFile.getString("name"))
+            assertTrue(statFile.getString("description").isNotEmpty())
             val required = statFile.getJSONObject("parameters").getJSONArray("required")
             assertTrue((0 until required.length()).any { required.getString(it) == "path" })
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun severalToolsCanBeDocumentedInOneCall() {
+        // `tool` 支持逗号分隔：一次往返取多个工具的参数，省掉逐个取文档的轮次。
+        val tools = tools()
+        try {
+            assertTrue(open(tools, AgentToolGroups.TERMINAL_GROUP.id).getBoolean("ok"))
+            val receipt = JSONObject(
+                tools.execute(
+                    AgentModelClient.ToolCall(
+                        "doc-many",
+                        AgentToolGroupCatalog.USE_GROUP,
+                        JSONObject()
+                            .put("group", AgentToolGroups.TERMINAL_GROUP.id)
+                            .put("tool", "stat_file,read_file")
+                            .toString(),
+                    ),
+                ).content,
+            )
+            assertTrue(receipt.getBoolean("ok"))
+            val names = (0 until receipt.getJSONArray("tool_docs").length())
+                .map { receipt.getJSONArray("tool_docs").getJSONObject(it).getString("name") }
+            assertEquals(listOf("stat_file", "read_file"), names)
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun unknownToolDocRequestListsAvailableNames() {
+        val tools = tools()
+        try {
+            assertTrue(open(tools, AgentToolGroups.TERMINAL_GROUP.id).getBoolean("ok"))
+            val result = doc(tools, AgentToolGroups.TERMINAL_GROUP.id, "no_such_tool")
+            assertEquals("UNKNOWN_TOOL", result.getString("code"))
+            assertTrue(
+                (0 until result.getJSONArray("available_tools").length())
+                    .any { result.getJSONArray("available_tools").getString(it) == "stat_file" },
+            )
         } finally {
             tools.close()
         }
@@ -287,10 +393,15 @@ class AgentLocalToolsGroupCallTest {
             assertTrue(receipt.getBoolean("ok"))
             assertEquals("打开 server 不再改写前缀，本轮即可调用", "now", receipt.getString("available"))
             assertEquals(AgentToolGroupCatalog.CALL, receipt.getString("call_via"))
-            val docs = receipt.getJSONArray("tool_docs")
+            // 单工具的小组放得下预算：参数随组回执一次给全，省掉再取一次文档的往返。
+            val inlineDocs = receipt.getJSONArray("tool_docs")
+            assertEquals(1, inlineDocs.length())
+            assertEquals("demo_tool", inlineDocs.getJSONObject(0).getString("name"))
+            assertTrue("随回执下发的必须带参数说明", inlineDocs.getJSONObject(0).has("parameters"))
+            val docs = doc(tools, server.id, "demo_tool").getJSONArray("tool_docs")
             assertEquals(1, docs.length())
             assertEquals("demo_tool", docs.getJSONObject(0).getString("name"))
-            assertTrue("回执必须带参数说明", docs.getJSONObject(0).has("parameters"))
+            assertTrue("按工具取到的必须带参数说明", docs.getJSONObject(0).has("parameters"))
 
             // 工具不在 tools 里，主校验器看不到它；转发入口按快照 schema 自行校验。
             assertEquals("INVALID_ARGUMENT", forward(tools, "demo_tool", JSONObject()).getString("code"))
@@ -299,6 +410,122 @@ class AgentLocalToolsGroupCallTest {
             assertTrue(forward(tools, "demo_tool", JSONObject().put("q", "x")).getBoolean("ok"))
             // 必须交给 MCP 执行器且用内层真实名：交回 AgentLocalTools.execute 会判 UNKNOWN_TOOL。
             assertEquals(listOf("demo_tool"), seen)
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun alwaysLoadToolTellsModelToCallDirectly() {
+        // 常驻工具已在 tools 里；经 tool_call 转发会绕过主校验器，必须拒绝并指回直接调用。
+        val server = mcpServer()
+        val seen = mutableListOf<String>()
+        val tools = tools(
+            dynamicGroups = listOf(server),
+            mcpSchemas = { mcpDemoSchemas() },
+            mcpExecutor = { call ->
+                seen += call.name
+                AgentModelClient.ToolResult("""{"ok":true}""")
+            },
+            mcpAlwaysLoad = setOf("demo_tool"),
+        )
+        try {
+            val result = forward(tools, "demo_tool", JSONObject().put("q", "x"))
+            assertEquals("TOOL_ALREADY_AVAILABLE", result.getString("code"))
+            assertTrue(result.getString("message").contains("直接调用"))
+            assertTrue("常驻工具不能经转发执行", seen.isEmpty())
+            // 已常驻的工具不应再出现在搜索结果里，避免模型反复“加载已加载的工具”。
+            val searched = JSONObject(
+                tools.execute(
+                    AgentModelClient.ToolCall(
+                        "search-1",
+                        AgentToolSearchCatalog.SEARCH,
+                        JSONObject().put("query", "select:demo_tool").toString(),
+                    ),
+                ).content,
+            )
+            assertEquals("NO_MATCHING_TOOLS", searched.getString("code"))
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun nativeGroupToolIsNeitherSearchableNorForwardable() {
+        // 会话级原生组的 schema 已在 tools 里：目录的组索引与枚举都不宣传它，
+        // 执行侧必须读同一份快照——否则模型会搜到一批本就能直接调用的工具，
+        // 或被 TOOL_GROUP_NOT_LOADED 指示去开一个目录根本没宣传的组。
+        val tools = tools(nativeGroups = setOf(AgentToolGroups.TERMINAL_GROUP.id))
+        try {
+            assertEquals(
+                "原生组不该再被当延迟组打开",
+                "TOOL_ALREADY_AVAILABLE",
+                open(tools, AgentToolGroups.TERMINAL_GROUP.id).getString("code"),
+            )
+            val forwarded = forward(tools, "stat_file", JSONObject().put("path", "/sdcard"))
+            assertEquals("TOOL_ALREADY_AVAILABLE", forwarded.getString("code"))
+            assertTrue(forwarded.getString("message").contains("直接调用"))
+
+            val searched = JSONObject(
+                tools.execute(
+                    AgentModelClient.ToolCall(
+                        "search-1",
+                        AgentToolSearchCatalog.SEARCH,
+                        JSONObject().put("query", "select:stat_file").toString(),
+                    ),
+                ).content,
+            )
+            assertEquals("已常驻的工具不该出现在搜索结果里", "NO_MATCHING_TOOLS", searched.getString("code"))
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun deferredGroupStaysSearchableAndForwardableWhenNothingIsNative() {
+        // 反向护栏：没进原生集合时行为与既有完全一致——搜索仍能解锁组，转发仍按组内真实 schema 校验。
+        val tools = tools()
+        try {
+            val searched = JSONObject(
+                tools.execute(
+                    AgentModelClient.ToolCall(
+                        "search-1",
+                        AgentToolSearchCatalog.SEARCH,
+                        JSONObject().put("query", "select:stat_file").toString(),
+                    ),
+                ).content,
+            )
+            assertTrue(searched.getBoolean("ok"))
+            assertEquals(
+                AgentToolGroups.TERMINAL_GROUP.id,
+                searched.getJSONArray("matches").getJSONObject(0).getString("group"),
+            )
+            // 命中即解锁：缺 path 的调用现在该走到参数校验，而不是「组还没加载」。
+            assertEquals(
+                "INVALID_ARGUMENT",
+                forward(tools, "stat_file", JSONObject()).getString("code"),
+            )
+        } finally {
+            tools.close()
+        }
+    }
+
+    @Test fun searchMissListsUnavailableMcpServers() {
+        val server = mcpServer()
+        val tools = tools(
+            dynamicGroups = listOf(server),
+            searchDescriptions = mapOf("demo_tool" to "demo server tool"),
+            mcpUnavailable = mapOf("demo" to "needs_auth"),
+        )
+        try {
+            val payload = JSONObject(
+                tools.execute(
+                    AgentModelClient.ToolCall(
+                        "search-1",
+                        AgentToolSearchCatalog.SEARCH,
+                        JSONObject().put("query", "quantum").toString(),
+                    ),
+                ).content,
+            )
+            assertEquals("NO_MATCHING_TOOLS", payload.getString("code"))
+            assertEquals("needs_auth", payload.getJSONObject("unavailable_servers").getString("demo"))
         } finally {
             tools.close()
         }

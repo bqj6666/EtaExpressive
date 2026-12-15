@@ -10,7 +10,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /** schema 版本唯一声明处：@Database 与迁移测试断言都引用它，升版本只改这一行。 */
-internal const val ETA_SCHEMA_VERSION = 41
+internal const val ETA_SCHEMA_VERSION = 45
 
 @Database(
     entities = [
@@ -28,6 +28,7 @@ internal const val ETA_SCHEMA_VERSION = 41
         RuntimeInFlightEventEntity::class,
         SkillRegistryEntity::class,
         McpServerEntity::class,
+        McpServerToolChunkEntity::class,
         MediaIndexEntity::class,
         MediaSourceEntity::class,
         DispatchClaimEntity::class,
@@ -404,6 +405,48 @@ internal abstract class EtaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * MCP 服务器级常驻加载列：只加一列、带 0 默认值，旧数据保持既有渐进加载行为。
+         * 与 MIGRATION_40_41 同型加存在判断——开发期脏工作树可能已在 42 上落过列。
+         */
+        internal val MIGRATION_41_42 = Migration(41, 42) { database ->
+            if (!tableHasColumn(database, "mcp_servers", "always_load")) {
+                database.execSQL(
+                    "ALTER TABLE mcp_servers ADD COLUMN always_load INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        internal val MIGRATION_42_43 = Migration(42, 43) { database ->
+            if (!tableHasColumn(database, "mcp_servers", "tools_truncation_reason")) {
+                database.execSQL("ALTER TABLE mcp_servers ADD COLUMN tools_truncation_reason TEXT")
+            }
+        }
+
+        internal val MIGRATION_43_44 = Migration(43, 44) { database ->
+            database.execSQL(
+                "CREATE TABLE IF NOT EXISTS mcp_server_tool_chunks (" +
+                    "server_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, content TEXT NOT NULL, " +
+                    "PRIMARY KEY(server_id, chunk_index), " +
+                    "FOREIGN KEY(server_id) REFERENCES mcp_servers(id) " +
+                    "ON UPDATE NO ACTION ON DELETE CASCADE)",
+            )
+            database.execSQL(
+                "CREATE INDEX IF NOT EXISTS index_mcp_server_tool_chunks_server_id " +
+                    "ON mcp_server_tool_chunks(server_id)",
+            )
+        }
+
+        /**
+         * 最终回复的轮耗时列：只加一列、可空，老数据与失败轮次保持 null（页脚不显示耗时）。
+         * 与 MIGRATION_40_41 同型加存在判断——开发期脏工作树可能已在 44 上落过列。
+         */
+        internal val MIGRATION_44_45 = Migration(44, 45) { database ->
+            if (!tableHasColumn(database, "conversation_messages", "duration_ms")) {
+                database.execSQL("ALTER TABLE conversation_messages ADD COLUMN duration_ms INTEGER")
+            }
+        }
+
         internal val MIGRATION_30_31 = Migration(30, 31) { database ->
             database.execSQL(
                 "ALTER TABLE model_providers ADD COLUMN session_gateway_json TEXT NOT NULL DEFAULT ''"
@@ -676,6 +719,10 @@ internal abstract class EtaDatabase : RoomDatabase() {
             MIGRATION_38_39,
             MIGRATION_39_40,
             MIGRATION_40_41,
+            MIGRATION_41_42,
+            MIGRATION_42_43,
+            MIGRATION_43_44,
+            MIGRATION_44_45,
         )
     }
 }

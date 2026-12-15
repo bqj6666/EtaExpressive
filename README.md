@@ -15,7 +15,7 @@
 
 EtaExpressive 不仅是一个聊天框。将您自己的模型接入手机：它可以调用系统 API、查看屏幕、运行终端、读写文件，也能检索通知、日程、相册等本机信息。在同一轮对话中，提问与任务执行可无缝衔接。
 
-本项目基于 [Eta](https://github.com/Mangi-11/Eta)。上游项目已构建了 Agent Runtime、系统入口和工具层；本 Fork 致力于进一步优化日常使用体验，包括压缩策略、备份与还原、打开方式、视觉模型、浏览器以及 Linux 环境。模型与服务商由您自行选择，**需要自备 API Key（BYOK）**。
+本项目基于 [Eta](https://github.com/Mangi-11/Eta)。上游已构建了 Agent Runtime、系统入口和工具层；本 Fork 在此之上重做了 **Material Design 3 Expressive** 界面，并补充了一批移动场景与 Agent 能力，详见下节。模型与服务商由您自行选择，**需要自备 API Key（BYOK）**。
 
 **它能实际访问的系统范围**：
 - **系统**：闹钟、音量、媒体播放与设备状态，直接通过 Android API 调用，无需逐步操作界面。
@@ -29,17 +29,24 @@ EtaExpressive 不仅是一个聊天框。将您自己的模型接入手机：它
 [下载 APK](https://github.com/Sam-Fic/EtaExpressive/releases/latest) · [快速开始](#快速开始)
 
 ## 本 Fork 的变化
-本项目在 [Eta 上游](https://github.com/Mangi-11/Eta) 的基础上，主要围绕 **Material Design 3 Expressive（M3E）** 的视觉风格重新设计了界面外观，并补充了一批功能改进。以下列出与上游相比的核心差异（完整改动见提交历史）：
+本 Fork 基于 [Eta 上游](https://github.com/Mangi-11/Eta)，主要工作是 **Material Design 3 Expressive（M3E）** 界面重构，以及一批上游没有的移动场景与 Agent 能力。以下只列部分（完整改动见提交历史）：
 
-### 外观与 UI
-- **Material Design 3 Expressive（M3E）适配**：对话气泡、卡片、按钮与过渡动效均参考 [Material Design 3 Expressive](https://m3.material.io) 的示例规范重新设计，整体视觉更贴近 Google 最新的 Material 表达风格。
-- **细节打磨**：界面细节仍在持续优化中，欢迎体验。如有建议，请随时提交 Issue 或 Pull Request。
+### 界面与交互
+- **全界面 M3E 重构**：按钮、卡片、分段选择器、下拉与对话框统一使用官方 M3E 组件与令牌；按压 morph、列表增删动画、空态规范与破坏性操作配色按同一套标准收敛。
+- **宽屏与转场**：设置页在宽屏采用 list-detail（左栏常驻、右栏独立返回栈）；页面转场使用 miuix NavDisplay，兼容系统屏幕圆角；管理列表统一多选批量操作。
 
-### 功能改进
-- **MCP 自主配置**：新增 `eta_configure_mcp` 工具，允许 Agent 通过对话自行配置 MCP 服务器（增、删、改、查、刷新发现、启用/停用工具），配置将于下一轮对话生效。
-- **本地 Skill 安装**：新增 `skills_install_local` 工具，支持直接从手机本地目录（如下载文件夹、解压后的 ZIP、Linux 工作区路径）安装 Skill；自动校验目录内是否仅含单一 Skill，并支持覆盖已有版本。
-- **CI 与测试稳定性**：修复了多组单元测试中的时序敏感断言与 Lint 错误，确保 `verify` 作业在 GitHub Actions 中稳定通过。
-- **Release 工作流**：跟进实际发版流程，补充了中英双语更新日志的自动生成与 Release Assets 上传功能。
+### 手机场景
+- **小米超级岛 / 实时活动**：接入小米超级岛 `param_v2` 模板 16，按「新 ID 首发展开、8 秒自动撤销」的双通道机制呈现；任务运行进度，以及完成、失败、停止与等待回答等状态均可上岛，岛面「补充」键可直接展开输入。非小米设备回退官方实时活动或普通通知。
+- **语音**：聊天输入区与助手弹窗的「口述」用流光胶囊完成听写，支持 sherpa-onnx / sherpa-ncnn 离线语音包本地识别与合成；屏幕快捷预设按前台应用、屏幕文字与使用频次排序，可翻译屏幕、记取码、整理内容或解答题目。
+- **翻译与端侧 OCR**：对话内 `translate` 工具、独立翻译模型与系统文本菜单「翻译」（划词结果先落草稿）；应用级端侧 OCR 可按取码、唤醒识屏、图片翻译、整理屏幕分场景启用。
+
+### Agent 能力
+- **判断模型**：每轮首个模型请求前用轻量模型判断意图并收窄可用工具组，支持控制/建议/影子模式、升级复判与失败放行/保守策略。
+- **工具审查四档**：只读 / 标准 / 智能审查 / 完全放行；智能审查可由对话模型或判断模型逐次裁决中高风险调用。
+- **工具渐进加载**：`tools_search` 按关键词发现并解锁工具组，MCP 工具按 server 延迟加载，减少每轮下发的工具目录。
+- **调度智能体**：主会话只负责路由与研判，子任务以工单派发到调度台，支持等待回答、操作权排队与完成回报。
+- **远程智能体**：可接入局域网内运行的 Pi / OpenCode，把手机作为远程会话的前端。
+- **对话内自配置**：`eta_configure_mcp` 让 Agent 管理 MCP 服务器（增删改查、刷新发现、启停工具）；`skills_install_local` 支持从本地目录安装 Skill。
 
 如需完整的新增功能列表，请参阅本仓库的 [Releases](https://github.com/Sam-Fic/EtaExpressive/releases) 与 [提交历史](https://github.com/Sam-Fic/EtaExpressive/commits/main)。
 
@@ -95,7 +102,7 @@ Provider 层支持 OpenAI-compatible Chat Completions、Responses API 和 Anthro
 提供商配置中的“自定义请求头”默认折叠，可添加、编辑和删除名称/值对，保存后用于模型列表与对话请求；“测试连接”会使用尚未保存的配置。支持覆盖 `User-Agent`，认证和传输请求头仍由 EtaExpressive 管理。连接 OpenCode 官方端点时，EtaExpressive 会自动为每段对话发送稳定的 `x-opencode-session`，无需手动填写；默认客户端标识仍为 `Eta`。
 
 ## 系统助手入口
-- **长按电源键**：选择唤起系统默认助手、Gemini 或 EtaExpressive。
+- **长按电源键**：选择唤起厂商默认助手、Gemini 或 EtaExpressive。
 - **EtaExpressive 系统助手**：从电源键入口打开 EtaExpressive 文字对话面板，支持屏幕上下文与连续追问。
 - **小布 / 超级小爱接管**：保留厂商助手的电源键入口，并将请求路由至 EtaExpressive，使用您自行配置的模型。
 
@@ -136,6 +143,8 @@ Provider 层支持 OpenAI-compatible Chat Completions、Responses API 和 Anthro
 - [Eta](https://github.com/Mangi-11/Eta)：本项目基于的上游项目。
 - [y2485871697/Eta](https://github.com/y2485871697/Eta)：参考仓库，大量实用功能均来自此分支。
 - [Number444/Eta](https://github.com/Number444/Eta)：参考分支，小米超级岛的实现来源：焦点通知 param_v2 官方协议、双通道岛展开机制（新 ID 首发才展开、8 秒自动撤销）与真机全链路测试文档。
+- [baiyigrey/SubwayIsland](https://github.com/baiyigrey/SubwayIsland)：SystemUI 焦点通知权限 / 白名单签名校验的定向放行与插件 ClassLoader 重装实现参考（MIT）。
+- [Ralsei1337/dsha-island](https://github.com/Ralsei1337/dsha-island)：`canShowFocus` / `checkSignatures` 放行点与「目标包名 + 短时间窗」做法的参考（MIT）。
 - [liyunkkk/Eta](https://github.com/liyunkkk/Eta)：参考分支，灵动岛思维流的实现来源：思考/输出流式预览、工具语义化与通知卡片呼吸动效计时。
 - [NatumRagnag/Eta](https://github.com/NatumRagnag/Eta)：参考分支，小米宿主桥接的实现来源：HyperOS 4 UIAgent 工具桥、内部 ToolsBridge 与 Vision / 外部 Agent 服务。
 - [yooma1/Eta666](https://github.com/yooma1/Eta666)：参考分支，米家直连的实现来源：mijia 云客户端（OAuth2 授权 / 设备同步 / 属性读写 / 动作）、MIoT 规格解析与中文语音匹配核心零改造移植，`mijia_control` 工具目录原样引入；设置界面按本仓 M3 分段列表口径重写。
@@ -152,6 +161,8 @@ Provider 层支持 OpenAI-compatible Chat Completions、Responses API 和 Anthro
 - [libxposed API](https://github.com/libxposed/api)：现代 Xposed API。
 - [miuix](https://github.com/compose-miuix-ui/miuix)：页面切换转场专用库——NavDisplay 导航容器提供栈式转场动画与系统屏幕圆角适配；界面组件本体为 Material Design 3 Expressive，不使用 miuix 组件。
 - [multiplatform-markdown-renderer](https://github.com/mikepenz/multiplatform-markdown-renderer)：聊天消息与悬浮内容的 Markdown 渲染库，提供 Compose 多平台渲染与 Material 3 样式适配。
+- [erweixin/RaTeX](https://github.com/erweixin/RaTeX)：聊天公式的原生 LaTeX 排版引擎，Android 原生库随包分发（MIT）。
+- [KaTeX fonts](https://github.com/KaTeX/KaTeX)：公式渲染使用的字体素材，随包分发（SIL Open Font License 1.1）。
 - [Zafiro](https://github.com/niki914/zafiro)：用户对话气泡的样式参考。其气泡设计与 Google Material Design 3 Expressive 的示例气泡高度相似，因此采用并适配到本项目。
 - [Material Design 3 Expressive](https://m3.material.io)：Google Material Design 3 Expressive 官方站点，本程序的界面设计语言与视觉风格均参考自其中的示例与规范。
 - [KernelSU](https://github.com/tiann/KernelSU)：本应用“外观与主题”子设置页面的设计参考。

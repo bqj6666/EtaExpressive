@@ -27,6 +27,9 @@ internal class RootShellDeviceController(
     private val logger: AgentLogger,
     private val screenshotExcludedPackages: () -> Set<String> = { emptySet() },
     private val rootAvailable: () -> Boolean = { RootAccess.isGranted },
+    private val processStarter: (List<String>) -> Process = { command ->
+        ProcessBuilder(*command.toTypedArray()).redirectErrorStream(false).start()
+    },
 ) {
     data class Observation(
         val content: String,
@@ -330,7 +333,7 @@ internal class RootShellDeviceController(
         AgentAccessibilityService.current()?.let { service ->
             return scrollActionJson("scroll", service.scrollCurrent(parsed, parsedAmount, displayId = displayId))
         }
-        if (!rootAvailable()) return accessibilityUnavailable()
+        if (CanvasRoutingPolicy.isVirtualDisplay(displayId) || !rootAvailable()) return accessibilityUnavailable()
         val beforeNodes = dumpUiNodes(120)
         val targetBounds = beforeNodes
             .asSequence()
@@ -583,12 +586,14 @@ internal class RootShellDeviceController(
         while (System.currentTimeMillis() <= deadline) {
             attempts++
             val service = AgentAccessibilityService.current()
-            if (service == null && !rootAvailable()) return accessibilityUnavailable()
-            val nodes = service
-                ?.queryNodes(120, displayId)
-                ?.map { it.toUiNode() }
-                ?.takeIf { it.isNotEmpty() }
-                ?: if (rootAvailable() && !isVirtual) dumpUiNodes(120) else emptyList()
+            if (service == null && (isVirtual || !rootAvailable())) return accessibilityUnavailable()
+            val nodes = if (service != null) {
+                service.queryNodes(120, displayId).map { it.toUiNode() }
+            } else if (rootAvailable() && !isVirtual) {
+                dumpUiNodes(120)
+            } else {
+                emptyList()
+            }
             val match = nodes.firstOrNull { node ->
                 val haystacks = if (includeDesc) listOf(node.text, node.desc) else listOf(node.text)
                 haystacks.any { value -> matches(value, needle, matchMode) }
@@ -936,7 +941,17 @@ internal class RootShellDeviceController(
             )
             return emptyList()
         }
-        return parseUiNodes(result.output, maxNodes)
+        val parsed = try {
+            parseUiNodes(result.output, maxNodes)
+        } catch (_: org.xmlpull.v1.XmlPullParserException) {
+            logger.warn("Agent device action=dump_ui outcome=failed source=root code=INVALID_XML")
+            return emptyList()
+        }
+        logger.info(
+            "Agent device action=dump_ui outcome=succeeded source=root " +
+                "exitCode=${result.exitCode} nodeCount=${parsed.size} outputChars=${result.output.length}"
+        )
+        return parsed
     }
 
     private fun parseUiNodes(xml: String, maxNodes: Int): List<UiNode> {
@@ -1289,9 +1304,7 @@ internal class RootShellDeviceController(
         vararg command: String
     ): ProcessBytesResult {
         val process = runCatching {
-            ProcessBuilder(*command)
-                .redirectErrorStream(false)
-                .start()
+            processStarter(command.toList())
         }.getOrElse {
             return ProcessBytesResult(-1, ByteArray(0), it.message.orEmpty().toByteArray())
         }

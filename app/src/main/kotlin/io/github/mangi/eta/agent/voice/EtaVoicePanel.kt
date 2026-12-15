@@ -53,7 +53,9 @@ import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CancelPresentation
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Feedback
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Quiz
 import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -97,6 +99,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -147,6 +150,13 @@ internal data class EtaVoiceUiState(
     val phase: EtaVoicePhase = EtaVoicePhase.READY,
     val status: EtaVoiceStatus = EtaVoiceStatus.InputRequest,
     val screenContext: EtaScreenContextUiState = EtaScreenContextUiState(),
+    /**
+     * 最近一次纯本地取码卡可反馈时非空（值为卡片 id）。
+     *
+     * 不用布尔值：发送、重新识别、关窗都只需把 cardId 置空，反馈素材与入口天然一起失效，
+     * 不会出现「入口还在、素材已清」的半状态。
+     */
+    val pickupFeedbackCardId: String? = null,
 )
 
 internal sealed interface EtaVoiceStatus {
@@ -246,6 +256,19 @@ internal enum class ScreenContextPreset(
         toolPreset = AgentVoiceToolPresets.SCREEN_PICKUP_CODE,
         icon = Icons.AutoMirrored.Rounded.ReceiptLong,
     ),
+    /**
+     * 解答屏幕上的题目：与「翻译 / 整理」同为纯对话预设，零工具，截图直接随消息附图。
+     *
+     * 图标取证：`Icons.Rounded.Quiz` 来自本仓 `material-icons-extended:1.7.8`
+     * （`gradle/libs.versions.toml` 的 `materialIcons`），已在该 AAR 的 `jars/classes.jar`
+     * 中确认存在 `androidx/compose/material/icons/rounded/QuizKt.class`。
+     */
+    SOLVE(
+        labelRes = R.string.voice_screen_preset_solve,
+        promptRes = R.string.voice_screen_preset_solve_prompt,
+        toolPreset = AgentVoiceToolPresets.SCREEN_SOLVE,
+        icon = Icons.Rounded.Quiz,
+    ),
 }
 
 /**
@@ -326,6 +349,29 @@ private val ScreenContextPreviewImageSize =
 private val ScreenContextPreviewImageCorner =
     ScreenContextPreviewCardCorner - ScreenContextPreviewInset
 
+/**
+ * 取码反馈 chip 专属间距收敛量。
+ *
+ * 当前浮窗把这枚 suggestion chip 放在 composer 首行，卡片底 → chip 顶的间距由
+ * `ConversationComposerGap(14) + 消息列表 bottomInset(8) + 输入区 top padding(8)`
+ * 合成 30dp；项目内「建议芯片 → 上方正文」是 `TurnInnerEdge(2) + RowBaseHalf(8) = 10dp`。
+ * 差出的 20dp 只从这枚 chip 自身占位里吃掉：chip 上提 20dp、同时把占位高度减少 20dp，
+ * 后续输入区位置不变。全局 14dp 裁剪线、bottomInset 与 composer padding 都不动。
+ */
+private val PickupFeedbackGapCollapse = 20.dp
+
+/**
+ * 上提内容并等量缩短自身占位：后续兄弟节点仍紧贴内容底边，视觉上只吞掉顶部空隙。
+ * 量到 0 时自动让位（动画收起阶段 placeable 高度不足 20dp 时按实际高度收敛）。
+ */
+private fun Modifier.collapseTopGap(amount: Dp): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    val collapse = amount.roundToPx().coerceAtMost(placeable.height)
+    layout(placeable.width, placeable.height - collapse) {
+        placeable.placeRelative(0, -collapse)
+    }
+}
+
 @Composable
 internal fun EtaVoicePanel(
     state: EtaVoiceUiState,
@@ -346,6 +392,8 @@ internal fun EtaVoicePanel(
     onScreenContextSelect: () -> Unit,
     onScreenContextRemove: () -> Unit,
     onScreenContextPreset: (ScreenContextPreset) -> Unit,
+    /** 屏幕取码结果卡的「识别有误」入口：服务侧负责预填提示词与截图。 */
+    onPickupFeedback: () -> Unit,
     onSubmit: (String) -> Unit,
     onStop: () -> Unit,
     onClose: () -> Unit,
@@ -506,6 +554,7 @@ internal fun EtaVoicePanel(
                     onScreenContextSelect = onScreenContextSelect,
                     onScreenContextRemove = onScreenContextRemove,
                     onScreenContextPreset = onScreenContextPreset,
+                    onPickupFeedback = onPickupFeedback,
                     onSubmit = {
                         keyboard?.hide()
                         onSubmit(it)
@@ -571,6 +620,7 @@ private fun BoxScope.AssistantPanel(
     onScreenContextSelect: () -> Unit,
     onScreenContextRemove: () -> Unit,
     onScreenContextPreset: (ScreenContextPreset) -> Unit,
+    onPickupFeedback: () -> Unit,
     onSubmit: (String) -> Unit,
     onStop: () -> Unit,
     onClose: () -> Unit,
@@ -857,6 +907,7 @@ private fun BoxScope.AssistantPanel(
                 onScreenContextSelect = onScreenContextSelect,
                 onScreenContextRemove = onScreenContextRemove,
                 onScreenContextPreset = onScreenContextPreset,
+                onPickupFeedback = onPickupFeedback,
                 onSubmit = { text ->
                     // 发送即重新锚定底部（对齐主界面 onSubmit 的语义）：用户主动发送要回到
                     // 末尾；服务注入的新消息不再重锚，上翻阅读不会被拽回去。
@@ -899,6 +950,7 @@ private fun AssistantComposer(
     onScreenContextSelect: () -> Unit,
     onScreenContextRemove: () -> Unit,
     onScreenContextPreset: (ScreenContextPreset) -> Unit,
+    onPickupFeedback: () -> Unit,
     onSubmit: (String) -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
@@ -960,7 +1012,35 @@ private fun AssistantComposer(
     val showScreenPresets = state.screenContext.phase == EtaScreenContextPhase.AVAILABLE &&
         state.screenContext.presetRankingSettled &&
         !hasDraftContent
+    // 取码结果页的反馈入口：只在最近一次纯本地取码卡可反馈、输入区没草稿、也没在跑的时候出现。
+    // 已有草稿时不显示，避免一键覆盖用户正在打的内容。
+    val showPickupFeedback = state.pickupFeedbackCardId != null &&
+        !hasDraftContent &&
+        !processing
+    // 与 chip 自己的 expand/shrink 同步收敛，避免入场前几帧整块被抬出可视区。
+    val feedbackGapCollapse by animateDpAsState(
+        targetValue = if (showPickupFeedback) PickupFeedbackGapCollapse else 0.dp,
+        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(),
+        label = "pickup_feedback_gap",
+    )
     Column(modifier = modifier) {
+        AnimatedVisibility(
+            visible = showPickupFeedback,
+            modifier = Modifier.collapseTopGap(feedbackGapCollapse),
+            enter = fadeIn(fadeEnterSpec) + expandVertically(shrinkTallSpec),
+            exit = fadeOut(fadeExitSpec) + shrinkVertically(shrinkTallSpec),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+            ) {
+                PickupFeedbackChip(
+                    enabled = !processing,
+                    onClick = onPickupFeedback,
+                )
+            }
+        }
         ScreenContextAttachment(
             state = state.screenContext,
             enabled = !processing,
@@ -1198,6 +1278,25 @@ private fun AddScreenContextChip(
                 )
                 else -> Unit
             }
+        },
+    )
+}
+
+@Composable
+private fun PickupFeedbackChip(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    ScreenContextActionChip(
+        label = stringResource(R.string.pickup_rules_record_feedback),
+        enabled = enabled,
+        onClick = onClick,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Feedback,
+                contentDescription = null,
+                modifier = Modifier.size(SuggestionChipDefaults.IconSize),
+            )
         },
     )
 }

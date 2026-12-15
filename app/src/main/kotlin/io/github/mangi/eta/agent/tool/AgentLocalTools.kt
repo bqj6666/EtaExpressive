@@ -17,8 +17,10 @@ import io.github.mangi.eta.agent.device.DeviceControlUnavailableException
 import io.github.mangi.eta.agent.device.RootAccess
 import io.github.mangi.eta.agent.device.RootShellDeviceController
 import io.github.mangi.eta.agent.device.BoundedRootCommandExecutor
+import io.github.mangi.eta.agent.model.AgentFileSystemTier
 import io.github.mangi.eta.agent.model.AgentMediaSearchToolCatalog
 import io.github.mangi.eta.agent.model.AgentPickupCodeToolCatalog
+import io.github.mangi.eta.agent.model.AgentPickupRuleToolCatalog
 import io.github.mangi.eta.agent.model.AgentModelClient
 import io.github.mangi.eta.agent.model.AgentHttpClient
 import io.github.mangi.eta.agent.device.LocalNetworkPermission
@@ -31,6 +33,7 @@ import io.github.mangi.eta.agent.model.AgentSelfSettingsToolCatalog
 import io.github.mangi.eta.agent.model.AgentToolGroups
 import io.github.mangi.eta.agent.model.AgentToolGroup
 import io.github.mangi.eta.agent.model.AgentToolGroupCatalog
+import io.github.mangi.eta.agent.model.AgentToolDocsBudget
 import io.github.mangi.eta.agent.model.AgentToolCatalog
 import io.github.mangi.eta.agent.model.AgentToolCallValidator
 import io.github.mangi.eta.agent.model.AgentToolSearch
@@ -68,6 +71,7 @@ import io.github.mangi.eta.agent.terminal.terminalEnvironment
 import io.github.mangi.eta.agent.terminal.RootShellTerminalController
 import io.github.mangi.eta.agent.terminal.SharedFolderMounts
 import io.github.mangi.eta.config.Prefs
+import io.github.mangi.eta.agent.voice.EtaScreenInterfaceLocale
 import io.github.mangi.eta.agent.voice.tts.SpeechPlayback
 import io.github.mangi.eta.agent.voice.tts.AGENT_SPEECH_OWNER
 import io.github.mangi.eta.agent.voice.tts.AgentSpeechReport
@@ -176,6 +180,13 @@ internal class AgentLocalTools(
     /** 当前会话 id，用于把子代理组应用到本会话。 */
     private val agentConversationId: String = "",
     /**
+     * 对话内翻译的执行体（文本 + 可选图片 data URL → 译文）。
+     *
+     * 由 runtime 注入 `AgentTranslateTool`：翻译模型配置解析与请求都在 model 层，
+     * 本类只负责取图与参数校验。null = 本 run 没有翻译能力，调用时回退为明确报错。
+     */
+    private val translateExecutor: ((String, String, String?) -> String)? = null,
+    /**
      * 动态延迟组（MCP server）：tools_use_group / tools_search 与静态组同一套闸门。
      * 成员由各 run 的 MCP 快照决定，run 内冻结。
      */
@@ -185,11 +196,23 @@ internal class AgentLocalTools(
      * 目录每轮重建时由 AgentModelClient 清空重填，MCP 描述在快照装配时并入。
      */
     private val toolSearchDescriptions: () -> Map<String, String> = { emptyMap() },
+    /** 工具名 → MCP `_meta` 检索补充词；缺省为空，不影响静态工具评分。 */
+    private val toolSearchHints: () -> Map<String, String> = { emptyMap() },
+    /** `select:` 的 MCP 别名：原始工具名、`server/tool` 与标题。 */
+    private val mcpToolAliases: (String) -> List<String> = { emptyList() },
+    /** 本轮 server 级或工具级常驻的 MCP 工具名；这些工具已在 `tools` 里，无需搜索/开组。 */
+    private val mcpAlwaysLoadNames: () -> Set<String> = { emptySet() },
     /**
-     * 渐进加载是否为「按工具」档（下发 tools_search）。按组档工具不在目录里，
-     * 正常不会被调用；这里兜底拒绝模型猜名重试，并指回 tools_use_group。
+     * 会话级原生组集合（渐进档）：这些延迟组的 schema 已原生下发在 `tools` 里。
+     *
+     * 目录侧按同一份集合把它们排除出组索引、`tools_use_group` 枚举与 `tools_search` 下发
+     * （见 AgentToolCatalog 的 `nativeGroups`）；执行侧必须读同一份，否则 `tools_search`
+     * 仍会把已常驻的工具搜出来并让模型经 `tool_call` 转发，`tool_call` 也会对常驻工具报
+     * 「组未加载」——目录与执行两套真相。缺省空集 = 非渐进档或快照缺失，行为与既有完全一致。
      */
-    private val toolSearchEnabled: () -> Boolean = { true },
+    private val nativeGroupsProvider: () -> Set<String> = { emptySet() },
+    /** 本轮不可用的 MCP server：server 名 → 原因，供 tools_search 未命中回执使用。 */
+    private val mcpUnavailableServers: () -> Map<String, String> = { emptyMap() },
     /**
      * 判断模型收窄后的可打开组（M2，control 模式）；null = 未接管。
      *
@@ -205,13 +228,20 @@ internal class AgentLocalTools(
      */
     private val decisionDiscoveryUnrestricted: () -> Boolean = { false },
     /**
-     * 缓存优先转发（search/group 档）：延迟组的工具不下发原生 schema，改为经 `tool_call` 转发。
+     * 缓存优先转发（渐进档）：延迟组的工具不下发原生 schema，改为经 `tool_call` 转发。
      *
      * 打开组时把每个工具的 `name / description / parameters` 作为工具结果回传（历史尾部），
      * 因此请求前缀保持字节稳定；执行侧只多一层「真实名解析 + 真实 schema 校验」，
      * 权限、敏感策略与媒体返回全部复用既有分支。
      */
     private val groupToolsViaCall: Boolean = false,
+    /**
+     * 跨 run 从历史恢复的已打开延迟组：必须与目录侧 `initialOpenedGroups` 同源。
+     *
+     * 目录看到组、执行侧仍为空时，模型经 `tool_call` 转发会被 [invokeGroupedTool]
+     * 报 `TOOL_GROUP_NOT_LOADED`，于是又白开一轮 tools_use_group。
+     */
+    initiallyOpenedToolGroups: Set<String> = emptySet(),
     /**
      * MCP 组的真实 schema（按组 id 渲染）。缓存优先档下 MCP 工具也不进 `tools`，
      * 回执文档与参数校验都从这里取；来源是 run 内冻结的 MCP 快照，与目录追加同源。
@@ -269,11 +299,39 @@ internal class AgentLocalTools(
     /**
      * 本次 run 里已按需打开的工具域。AgentModelClient 在下一轮重建目录时读取它，
      * 与技能安装的 next_turn 语义一致：打开后最早下一轮生效。
+     *
+     * 初始值来自跨 run 历史恢复（[initiallyOpenedToolGroups]）：目录侧已把组算作打开，
+     * 执行侧必须同样认可，否则 `tool_call` 转发仍会报未加载。
      */
-    private val openedToolGroups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val openedToolGroups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply {
+        addAll(initiallyOpenedToolGroups)
+    }
 
     /** 供宿主在每轮重建目录时读取。 */
     fun openedToolGroups(): Set<String> = openedToolGroups.toSet()
+
+    /**
+     * 本轮原生下发的延迟组（schema 已在 `tools` 里）；run 内不变，读一次即可。
+     *
+     * 与目录侧同源：目录按同一份快照把它们排除出组索引与 `tools_use_group` 枚举，
+     * 执行侧据此（1）不把它们放进 `tools_search` 的候选，（2）对经 `tool_call` 转发它们的
+     * 调用返回「已常驻，直接调用」，（3）`tools_use_group` 也不再把它们当延迟组打开。
+     * 懒读：快照由 AgentModelClient 在 run 开始时落盘，执行器创建早于它。
+     */
+    private val nativeGroupIds: Set<String> by lazy {
+        runCatching { nativeGroupsProvider() }.getOrDefault(emptySet())
+    }
+
+    /**
+     * 目录侧已预开的组（决策命中的组、屏幕上下文组）：执行侧必须同步认可。
+     *
+     * 这些组不经过 `tools_use_group`，目录会直接把它们当成已打开；只靠
+     * [initiallyOpenedToolGroups] 的历史种子还不够，否则经 `tool_call` 转发时
+     * 仍会报 `TOOL_GROUP_NOT_LOADED`，模型只能再走一次开组流程。
+     */
+    fun acceptPreOpenedToolGroups(groups: Set<String>) {
+        if (groups.isNotEmpty()) openedToolGroups.addAll(groups)
+    }
     private val deviceController = RootShellDeviceController(logger, {
         val excluded = screenshotExcludedPackages()
         if (selfSurface.active && runCatching(selfForegroundPackage).getOrNull() == context.packageName) {
@@ -306,6 +364,7 @@ internal class AgentLocalTools(
     private val selfMcpTools = AgentSelfMcpTools(context)
     private val mediaSearchTools = AgentMediaSearchTools(context)
     private val pickupCodeTools = AgentPickupCodeTools(context)
+    private val pickupRuleTools = AgentPickupRuleTools(context)
     /** 自进化底座：模型可自行创建声明式配方（工具），配方即时注册为可调用工具。 */
     // 与设置页共用进程级唯一 store：用户停用/删除配方后，agent 侧立即看到，不会继续暴露已收回的工具。
     internal val recipeStore = AgentToolRecipeStore.get(context)
@@ -482,8 +541,11 @@ internal class AgentLocalTools(
     }
 
     /**
-     * 打开一个延迟工具组。目录与系统提示只会宣传「开关允许且尚未打开」的组，
-     * 这里再按同一份判定复查：模型重放旧的 tools_use_group 调用也不能打开已关闭的组。
+     * 打开一个延迟工具组，或读取组内单个工具的参数文档。
+     *
+     * 目录与系统提示只会宣传「开关允许且尚未打开」的组，这里再按同一份判定复查：
+     * 模型重放旧的 tools_use_group 调用也不能打开已关闭的组。带 `tool` 时只返回该工具
+     * 一条文档，避免整组 schema 一次性进入历史后超过工具结果上限。
      */
     private fun useToolGroup(args: JSONObject): String {
         val requested = args.optString("group").trim()
@@ -492,6 +554,28 @@ internal class AgentLocalTools(
         val group = groupById(requested)
         if (group == null || !group.deferredByDefault) {
             return AgentToolGroupCatalog.unknownGroup(requested, known)
+        }
+        val requestedTools = args.optString("tool")
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        // 原生组的 schema 已经在 `tools` 里：目录的组索引与枚举都不宣传它，这里也不能把它
+        // 当延迟组打开——否则回执会让模型经 `tool_call` 转发一批本就能直接调用的工具。
+        if (group.id in nativeGroupIds) {
+            val usable = usableToolsOf(group)
+            val missing = requestedTools.firstOrNull { it !in usable }
+            if (missing != null) {
+                // 组是原生的，但这个成员没进目录（档位/权限/禁用）：给它组内真实可用的名单，
+                // 比说「直接调用」更省一轮。
+                return AgentToolGroupCatalog.unknownTool(group, missing, usable)
+            }
+            return errorResult(
+                code = "TOOL_ALREADY_AVAILABLE",
+                message = "工具组 ${group.id} 已随本轮目录原生下发，直接调用组内工具即可，无需加载；" +
+                    "也不要改用 ${AgentToolGroupCatalog.CALL} 转发本组工具。" +
+                    "工具列表里没有某个成员，说明它此刻被权限、档位或单工具禁用挡住。",
+            )
         }
         val failure = unlockGroup(group)
         if (failure != null) {
@@ -502,60 +586,114 @@ internal class AgentLocalTools(
         // 打开 server 不再改写请求前缀。没注入 MCP 执行器时退回原生语义
         // （MCP 是硬例外：执行侧没有第二份文档来源，见 mcpViaCall）。
         val viaCall = if (AgentToolGroups.isMcpGroupId(group.id)) mcpViaCall else groupToolsViaCall
+        // 组加载回执按预算带上参数文档：小组一次往返就够，放不下的只留名字（docs_omitted），
+        // 模型按需再取——整组 schema 一次性下发会撞上工具结果入历史上限被拦腰截断。
+        val allDocs = groupDocsOf(group, usable)
+        if (requestedTools.isNotEmpty()) {
+            val byName = jsonObjects(allDocs).associateBy { it.optString("name") }
+            val missing = requestedTools.firstOrNull { it !in byName }
+            if (missing != null) return AgentToolGroupCatalog.unknownTool(group, missing, usable)
+            val wanted = requestedTools.mapNotNull { byName[it] }
+            var selection = AgentToolDocsBudget.select(wanted)
+            // 单个工具超预算时不能只给名字：按工具取文档已是最后一步，再返回空集合就是死循环。
+            // 这时照旧整份下发（MCP 的外部 schema 可能很大，撞上工具结果上限会被截断，
+            // 但这比模型永远拿不到参数更可恢复——它至少能照着头 4k 字符试一次）。
+            if (selection.docs.length() == 0 && wanted.size == 1) {
+                selection = AgentToolDocsBudget.Selection(JSONArray().put(wanted.first()), emptyList())
+            }
+            return AgentToolGroupCatalog.toolDocResult(group, selection, requiresToolCall = viaCall)
+        }
         return AgentToolGroupCatalog.result(
             group = group,
             availableTools = usable,
-            toolDocs = if (viaCall) groupDocsOf(group, usable) else null,
             usage = if (viaCall) AgentToolGroups.groupUsage(group.id) else null,
             requiresToolCall = viaCall,
+            // 原生语义（next_turn）下 schema 本来就会进 `tools`，随回执再发一遍只是白占历史。
+            docs = if (viaCall) AgentToolDocsBudget.select(jsonObjects(allDocs)) else null,
         )
     }
 
-    /**
-     * 组内工具的文档快照（缓存优先转发回执用）；run 内不随已打开状态变化。
-     */
-    private val groupDocsCache = mutableMapOf<String, JSONArray>()
+    private fun jsonObjects(array: JSONArray): List<JSONObject> =
+        (0 until array.length()).mapNotNull { array.optJSONObject(it) }
 
-    private fun groupToolDocs(group: AgentToolGroup, usable: List<String>): JSONArray =
-        groupDocsCache.getOrPut(group.id) {
-            val capabilities = runCatching {
-                AgentToolCapabilities.capture(context).copy(
-                    virtualDisplay = runSurface == io.github.mangi.eta.agent.device.AgentTaskSurfaceMode.BACKGROUND,
-                )
-            }.getOrNull() ?: return@getOrPut JSONArray()
-            val tools = runCatching {
-                AgentToolCatalog.build(
-                    basicTools = basicToolsEnabled(),
-                    terminalTools = terminalToolsEnabled(),
-                    browserTools = browserToolsEnabled(),
-                    screenTools = screenToolsEnabled(),
-                    deviceTools = deviceToolsEnabled(),
-                    personalTools = personalToolsEnabled(),
-                    extensionsTools = extensionsToolsEnabled(),
-                    memoryTools = memoryToolsEnabled?.invoke() ?: false,
-                    capabilities = capabilities,
-                    // 全开只为拿到该组真实 schema；投影与禁用集仍按同一套判定生效。
-                    openedToolGroups = AgentToolGroups.allIds,
-                    dynamicGroups = dynamicToolGroups(),
-                    toolSearchEnabled = false,
-                )
-            }.getOrNull() ?: return@getOrPut JSONArray()
-            JSONArray().also { docs ->
-                val retained = AgentToolCatalog.retainOnly(tools, group.toolNames)
-                for (index in 0 until retained.length()) {
-                    val function = retained.optJSONObject(index)?.optJSONObject("function") ?: continue
-                    val name = function.optString("name")
-                    if (name !in usable) continue
-                    docs.put(
-                        JSONObject()
-                            .put("name", name)
-                            // 描述只留关键部分：整段文档会让回执比 schema 本身还长。
-                            .put("description", function.optString("description").take(200))
-                            .put("parameters", function.optJSONObject("parameters") ?: JSONObject()),
-                    )
-                }
+    /**
+     * 组内工具的文档快照（按工具取文档与 tool_call 校验共用）；run 内不随已打开状态变化。
+     *
+     * 缓存的是**整组原始文档**，「本组此刻可交付哪些工具」由调用方传入的 `usable` 每次过滤：
+     * 权限/开关在 run 中途变化时，回执名单仍按最新判定收窄，不会拿第一次的名单一直用下去。
+     */
+    private val groupDocsCache = java.util.concurrent.ConcurrentHashMap<String, JSONArray>()
+
+    /**
+     * 「全开目录」：run 内只构建一次，各组文档都从它切片。
+     *
+     * 旧实现每取一个组的文档就整份重建一次目录（约 50 KB JSON + 逐工具能力投影），
+     * 一个 run 里最多重建 9 次。schema 本身与已打开状态、能力时点都无关，缓存整份即可；
+     * 「本组此刻可交付哪些工具」仍由 [usableToolsOf] 每次单独判定并过滤回执。
+     */
+    @Volatile
+    private var openCatalog: JSONArray? = null
+
+    /**
+     * 全开目录用的「最宽松」能力快照：只为了让 [AgentToolCatalog.build] 原样吐出各组 schema。
+     *
+     * 这里刻意**不**用采集快照：目录投影按能力剔除工具，一旦用它，run 中途的授权或换执行
+     * 位置就会让已缓存的组文档永远缺那批工具——回执少报、参数校验还会把后来可用的工具判成
+     * 「未声明」。宁可在文档层多留、由 [usableToolsOf] 在回执层收窄，也不要按时间点冻结。
+     */
+    private val permissiveCapabilities = AgentToolCapabilities(rootAvailable = true, virtualDisplay = true)
+
+    private fun openCatalogOrBuild(): JSONArray {
+        openCatalog?.let { return it }
+        // 构建失败时**不缓存**：空目录一旦缓存，本 run 里所有组的文档都会永久为空，
+        // 一次瞬时失败被放大成整轮不可恢复。失败路径很罕见，重试的代价只是再构建一次。
+        val tools = runCatching {
+            AgentToolCatalog.build(
+                basicTools = basicToolsEnabled(),
+                terminalTools = terminalToolsEnabled(),
+                browserTools = browserToolsEnabled(),
+                screenTools = screenToolsEnabled(),
+                deviceTools = deviceToolsEnabled(),
+                personalTools = personalToolsEnabled(),
+                extensionsTools = extensionsToolsEnabled(),
+                memoryTools = memoryToolsEnabled?.invoke() ?: false,
+                capabilities = permissiveCapabilities,
+                // 全开只为拿到各组真实 schema；可交付性由 usableToolsOf 每次收窄。
+                openedToolGroups = AgentToolGroups.allIds,
+                dynamicGroups = dynamicToolGroups(),
+            )
+        }.getOrNull() ?: return JSONArray()
+        openCatalog = tools
+        return tools
+    }
+
+    private fun groupToolDocs(group: AgentToolGroup, usable: List<String>): JSONArray {
+        val raw = groupDocsCache[group.id] ?: rawGroupDocs(group).also { docs ->
+            // 空结果不缓存：目录构建失败是瞬时的，缓存空文档会让本 run 永远拿不到参数说明。
+            if (docs.length() > 0) groupDocsCache[group.id] = docs
+        }
+        return JSONArray().also { docs ->
+            for (index in 0 until raw.length()) {
+                val doc = raw.optJSONObject(index) ?: continue
+                if (doc.optString("name") in usable) docs.put(doc)
             }
         }
+    }
+
+    /** 组内工具的原始文档（未按可交付性收窄）；schema 稳定，run 内只需构建一次。 */
+    private fun rawGroupDocs(group: AgentToolGroup): JSONArray = JSONArray().also { docs ->
+        val retained = AgentToolCatalog.retainOnly(openCatalogOrBuild(), group.toolNames)
+        for (index in 0 until retained.length()) {
+            val function = retained.optJSONObject(index)?.optJSONObject("function") ?: continue
+            docs.put(
+                JSONObject()
+                    .put("name", function.optString("name"))
+                    // 文档按工具单独下发，单条不再砍描述；整组一次性回执才需要省长度。
+                    .put("description", function.optString("description"))
+                    .put("parameters", function.optJSONObject("parameters") ?: JSONObject()),
+            )
+        }
+    }
 
     /**
      * 缓存优先转发的通用入口。
@@ -576,6 +714,16 @@ internal class AgentLocalTools(
         if (requested.startsWith(ToolRecipeConstants.TOOL_PREFIX)) {
             return invokeRecipeTool(requested, args)
         }
+        val alwaysLoad = requested in mcpAlwaysLoadNames()
+        // 常驻工具已在 tools 里，应直接调用；经 tool_call 转发会绕过主校验器的 schema 检查。
+        if (alwaysLoad) {
+            return textResult(
+                errorResult(
+                    "TOOL_ALREADY_AVAILABLE",
+                    "工具「$requested」已常驻在工具列表中，直接调用即可；tool_call 只用于延迟组里的工具。",
+                ),
+            )
+        }
         val groupId = AgentToolGroups.groupOfTool(requested, dynamicToolGroups())
         if (groupId == null) {
             return textResult(
@@ -585,13 +733,41 @@ internal class AgentLocalTools(
                 ),
             )
         }
+        // 会话级原生组的 schema 已在 `tools` 里：与 MCP 常驻工具同一条理由——经 tool_call 转发
+        // 只会绕过主校验器的 schema 检查。旧行为会落到下面的 TOOL_GROUP_NOT_LOADED，模型被指示
+        // 去开一个目录根本没宣传的组，白付一轮。
+        // 成员仍要按 usableToolsOf 复查：组是原生的，组内某个工具却可能因档位、权限或禁用集
+        // 没进目录，那时说「直接调用」只会把模型送进主校验器的「未声明」拒绝。
+        if (groupId in nativeGroupIds) {
+            val nativeGroup = groupById(groupId)
+            val usable = nativeGroup?.let { usableToolsOf(it) }.orEmpty()
+            if (nativeGroup != null && requested !in usable) {
+                return textResult(
+                    errorResult(
+                        "TOOL_UNAVAILABLE",
+                        "工具「$requested」此刻不在工具列表里（被命令执行/写入档位、权限或单工具禁用挡住）。" +
+                            "组 $groupId 的其余工具已原生下发，可直接调用；本组可用：" +
+                            usable.joinToString(", "),
+                    ),
+                )
+            }
+            return textResult(
+                errorResult(
+                    "TOOL_ALREADY_AVAILABLE",
+                    "工具「$requested」所属组 $groupId 已随本轮目录原生下发，直接调用它即可；" +
+                        "tool_call 只用于尚未原生下发的延迟组里的工具。" +
+                        "若工具列表里没有它，说明它此刻被权限或档位挡住，不要重试。",
+                ),
+            )
+        }
         if (groupId !in openedToolGroups) {
             return textResult(
                 errorResult(
                     "TOOL_GROUP_NOT_LOADED",
                     "工具「$requested」所属组 $groupId 还没加载（组的加载状态只在本次运行内有效，" +
                         "历史里先前打开过不代表本次运行已打开）。先调用 tools_use_group(group=$groupId) " +
-                        "或 tools_search，从回执的 tool_docs 确认工具名与参数后再用 tool_call 调用。",
+                        "打开组，再用 tools_use_group(group=$groupId, tool=$requested) 读取该工具参数，" +
+                        "最后经 tool_call 调用。",
                 ),
             )
         }
@@ -613,7 +789,15 @@ internal class AgentLocalTools(
         val validation = AgentToolCallValidator(groupTools).validate(
             AgentModelClient.ToolCall(id = "", name = requested, argumentsJson = args.optJSONObject("arguments")?.toString() ?: "{}"),
         )
-        if (validation != null) return textResult(errorResult("INVALID_ARGUMENT", validation))
+        if (validation != null) {
+            return textResult(
+                errorResult(
+                    "INVALID_ARGUMENT",
+                    "$validation 参数不确定时，先调用 tools_use_group(group=${group?.id ?: groupId}, " +
+                        "tool=$requested) 读取完整参数，再重试这个调用。",
+                ),
+            )
+        }
         val inner = AgentModelClient.ToolCall(
             id = "",
             name = requested,
@@ -671,32 +855,42 @@ internal class AgentLocalTools(
                 docs.put(
                     JSONObject()
                         .put("name", name)
-                        // 与静态组同一上限：整段文档会让回执比 schema 本身还长。
-                        .put("description", function.optString("description").take(200))
+                        // 与静态组一致：按工具下发，单条保留完整描述。
+                        .put("description", function.optString("description"))
                         .put("parameters", function.optJSONObject("parameters") ?: JSONObject()),
                 )
             }
         }
     }
 
-    /** 组内工具的目录快照（schema 校验用），与回执文档同源。 */
-    private fun groupToolSchema(group: AgentToolGroup): JSONArray =
-        groupDocsCache.getOrPut("schema:${group.id}") {
-            val docs = groupDocsOf(group, usableToolsOf(group))
-            JSONArray().also { schemas ->
-                for (index in 0 until docs.length()) {
-                    val doc = docs.getJSONObject(index)
-                    schemas.put(
-                        JSONObject().put(
-                            "function",
-                            JSONObject()
-                                .put("name", doc.getString("name"))
-                                .put("parameters", doc.optJSONObject("parameters") ?: JSONObject()),
-                        ),
-                    )
-                }
+    /**
+     * 组内工具的目录快照（schema 校验用），与回执文档同源。
+     *
+     * 刻意**不按 [usableToolsOf] 收窄**：可交付性在 run 中途会变（用户授权、换执行位置），
+     * 按第一次的名单缓存 schema 会让后来变得可用的工具在校验器里「未声明」，调用被误拒。
+     * 不可交付的工具在 [invokeGroupedTool] 里已经先一步被 TOOL_UNAVAILABLE 拦掉。
+     */
+    private fun groupToolSchema(group: AgentToolGroup): JSONArray {
+        val key = "schema:${group.id}"
+        groupDocsCache[key]?.let { return it }
+        val docs = groupDocsOf(group, group.toolNames.toList())
+        val schemas = JSONArray().also { array ->
+            for (index in 0 until docs.length()) {
+                val doc = docs.getJSONObject(index)
+                array.put(
+                    JSONObject().put(
+                        "function",
+                        JSONObject()
+                            .put("name", doc.getString("name"))
+                            .put("parameters", doc.optJSONObject("parameters") ?: JSONObject()),
+                    ),
+                )
             }
         }
+        // 与回执文档同一条约定：空结果不缓存，瞬时失败不该让本 run 的参数校验一直失效。
+        if (schemas.length() > 0) groupDocsCache[key] = schemas
+        return schemas
+    }
 
     /**
      * 工具级关键词搜索（tools_search）：在「开关允许、尚未打开」的延迟组里按
@@ -716,34 +910,41 @@ internal class AgentLocalTools(
         // 闲聊逃生态下目录的枚举按 gate 全集下发（groupDiscoveryUnrestricted），搜索候选
         // 必须同步放行，否则目录宣传可搜、执行侧却搜不到——解锁语义见 unlockGroup。
         val unrestricted = decisionDiscoveryUnrestricted()
+        // 会话级原生组已经在 `tools` 里：目录的组索引与枚举都不宣传它们，搜索候选也必须排除，
+        // 否则模型会搜到一批本就能直接调用的工具，并被回执引导去走 tool_call 转发。
+        val native = nativeGroupIds
         val openable = AgentToolGroups.openableIds(availability, dynamic).filter { groupId ->
-            unrestricted || decisionLimit == null || groupId in decisionLimit ||
-                AgentToolGroups.isMcpGroupId(groupId)
+            groupId !in native &&
+                (unrestricted || decisionLimit == null || groupId in decisionLimit ||
+                    AgentToolGroups.isMcpGroupId(groupId))
         }
-        // 候选工具再按「本设备此刻真能下发」预收窄（同 usableToolsOf 的判定）：
+        // 候选工具再按「本设备此刻真能下发」预收窄（与 usableToolsOf 同一套判定）：
         // 搜到一个永远无法交付的工具，解锁整组也只是白付一轮。
-        // MCP 工具不在注册表里，可交付性由快照决定，只应用单工具禁用集。
-        val capabilities = runCatching {
-            AgentToolCapabilities.capture(context).copy(
-                virtualDisplay = runSurface == io.github.mangi.eta.agent.device.AgentTaskSurfaceMode.BACKGROUND,
-            )
-        }.getOrNull()
-        val disabled = runCatching { Prefs.disabledTools() }.getOrDefault(emptySet())
+        // MCP 工具不在注册表里，可交付性由快照决定，也不受文件档位约束。
+        val snapshot = runCapabilitySnapshot()
+        val disabled = snapshot.disabled
         val descriptions = toolSearchDescriptions()
+        val hints = toolSearchHints()
+        // 常驻工具已在 tools 里，搜索它们只会诱导模型空转；与 ZCode 的“已加载不可搜”一致。
+        val alwaysLoad = mcpAlwaysLoadNames()
         val candidates = openable.flatMap { groupId ->
             val group = groupById(groupId) ?: return@flatMap emptyList()
             val mcp = AgentToolGroups.isMcpGroupId(groupId)
             group.toolNames
                 .filter { name ->
-                    name !in disabled && (mcp || capabilities?.canDeliver(name) ?: true)
+                    name !in disabled && name !in alwaysLoad &&
+                        (mcp || deliverableStaticTool(snapshot, name))
                 }
                 .map { name ->
                     AgentToolSearch.Candidate(
                         name = name,
                         description = descriptions[name],
-                        searchHint = null,
+                        // MCP 的 `_meta` 检索词优先；内置工具没有它，用中文别名表兜底——
+                        // 工具名与描述都是英文，不补这一层中文关键词就永远搜不到。
+                        searchHint = hints[name] ?: AgentToolSearch.staticHint(name),
                         mcp = mcp,
                         groupId = groupId,
+                        aliases = if (mcp) mcpToolAliases(name) else emptyList(),
                     )
                 }
         }
@@ -751,7 +952,10 @@ internal class AgentLocalTools(
         if (hits.isEmpty()) {
             return AgentToolSearchCatalog.noMatches(
                 query,
-                AgentToolGroups.openableIds(availability, dynamic),
+                // 与候选同一份集合：原生组不该在「可打开的组」里被点名。
+                openable,
+                unavailableServers = mcpUnavailableServers(),
+                suggestedGroups = AgentToolGroups.suggestGroupIds(query, openable, dynamic),
             )
         }
         val unlocked = mutableSetOf<String>()
@@ -768,33 +972,31 @@ internal class AgentLocalTools(
         }
         val labels = hits.map { it.groupId }.distinct()
             .associateWith { AgentToolGroups.label(it, dynamic) }
-        // 缓存优先转发：命中的工具本就没进 tools，回执直接把参数说明带上，
-        // 模型不必再开一次组就能经 tool_call 调用。MCP 组同样适用（schema 由快照渲染）；
+        // 缓存优先转发：命中的工具本就没进 tools。MCP 组同样适用（schema 由快照渲染）；
         // 只有没注入 MCP 执行器、且命中里含 MCP 组时才退回原生语义。
         val viaCall = groupToolsViaCall &&
             (mcpViaCall || hits.none { AgentToolGroups.isMcpGroupId(it.groupId) })
-        val toolDocs = if (!viaCall) {
-            null
-        } else {
-            JSONArray().also { docs ->
-                unlocked.forEach { groupId ->
-                    val group = groupById(groupId) ?: return@forEach
-                    val hitNames = hits.filter { it.groupId == groupId }.mapTo(mutableSetOf()) { it.name }
-                    val groupDocs = groupDocsOf(group, usableToolsOf(group))
-                    for (index in 0 until groupDocs.length()) {
-                        val doc = groupDocs.getJSONObject(index)
-                        if (doc.optString("name") in hitNames) docs.put(doc)
-                    }
+        // 命中工具的参数文档按预算随回执下发：省掉「每个工具再取一次文档」的往返；
+        // 放不下的只留名字（docs_omitted），模型按需再取。组打不开的不给文档，免得教模型去调。
+        val docs = if (viaCall && unlocked.isNotEmpty()) {
+            val byName = hits.map { it.groupId }.distinct().filter { it in unlocked }
+                .flatMap { groupId ->
+                    val group = groupById(groupId) ?: return@flatMap emptyList()
+                    jsonObjects(groupDocsOf(group, usableToolsOf(group)))
                 }
-            }
+                .associateBy { it.optString("name") }
+            val hitNames = hits.filter { it.groupId in unlocked }.map { it.name }.distinct()
+            AgentToolDocsBudget.select(hitNames.mapNotNull { byName[it] })
+        } else {
+            null
         }
         return AgentToolSearchCatalog.result(
             hits = hits,
             labels = labels,
             unlockedGroups = unlocked,
             unavailableGroups = unavailable,
-            toolDocs = toolDocs,
             requiresToolCall = viaCall,
+            docs = docs,
         )
     }
 
@@ -802,25 +1004,80 @@ internal class AgentLocalTools(
      * 组内**本设备此刻真能下发**的工具子集。
      *
      * 目录在下发前还要经过 `AgentToolRequirements`（Root/LSPosed/ColorOS）、
-     * `AgentToolCapabilities`（无障碍、通知、用量、定位、日历）与单工具禁用集；
+     * `AgentToolCapabilities`（无障碍、通知、用量、定位、日历）、文件/命令档位与单工具禁用集；
      * 回执若照抄整组声明名，模型就会调用一批永远不会出现的工具。
      * 这里用同一套静态判定预先收窄，宁可少报也不多报。
      */
     private fun usableToolsOf(group: AgentToolGroup): List<String> {
-        val disabled = runCatching { Prefs.disabledTools() }.getOrDefault(emptySet())
-        // MCP 工具不在 AgentToolRequirements 注册表里（会判成 UNKNOWN_TOOL）：
+        val snapshot = runCapabilitySnapshot()
+        // MCP 工具不在 AgentToolRequirements 注册表里（会判成 UNKNOWN_TOOL），也不受文件档位约束：
         // 可交付性由快照与单工具启停决定，这里只应用禁用集。
         if (AgentToolGroups.isMcpGroupId(group.id)) {
-            return group.toolNames.filter { it !in disabled }.sorted()
+            return group.toolNames.filter { it !in snapshot.disabled }.sorted()
         }
-        val capabilities = runCatching {
-            AgentToolCapabilities.capture(context).copy(
-                virtualDisplay = runSurface == io.github.mangi.eta.agent.device.AgentTaskSurfaceMode.BACKGROUND,
-            )
-        }.getOrNull() ?: return emptyList()
+        val capabilities = snapshot.capabilities ?: return emptyList()
         return group.toolNames
-            .filter { name -> name !in disabled && capabilities.canDeliver(name) }
+            .filter { name -> name !in snapshot.disabled && deliverableStaticTool(snapshot, name) }
             .sorted()
+    }
+
+    /**
+     * 静态工具此刻能否交付：能力投影 + 文件/命令档位。
+     *
+     * 回执名单（[usableToolsOf]）与搜索候选（[searchTools]）共用同一条判定，
+     * 避免两处各写一份过滤条件后漂移。
+     */
+    private fun deliverableStaticTool(snapshot: RunCapabilitySnapshot, name: String): Boolean =
+        (snapshot.capabilities?.canDeliver(name) ?: true) &&
+            AgentFileSystemTier.publishes(snapshot.fileSystemTier, name)
+
+    /**
+     * run 内能力快照 + 文件档位 + 单工具禁用集的短期记忆。
+     *
+     * [usableToolsOf] / [searchTools] 每次都要回答「这台设备此刻能不能交付」，而采集要问通知监听、
+     * AppOps、定位/日历权限与机型判定——一次 GUI 重活几十次 `tool_call` 就是几十次重复的系统查询。
+     * 目录侧每轮仍重新采集（capabilitiesProvider），这里只服务执行侧的回执名单与转发预检，
+     * 因此用短 TTL 兜住「用户中途授权」：最多滞后 [CAPABILITY_CACHE_TTL_MS]，
+     * 不会把刚授权的能力一直判成不可用。执行位置（[runSurface]）变化立即失效：虚拟屏可用性跟着它变。
+     *
+     * 档位与目录同源：`AGENT_SHELL_TOOLS` 关掉时目录不下发 `run_command` / `terminal`，
+     * 此前候选与回执名单却照列它们，模型照着调只会拿一次拒绝——执行侧另有
+     * [fileSystemTierError] 兜底，所以不是越权，只是白付一轮。
+     */
+    private data class RunCapabilitySnapshot(
+        val surface: io.github.mangi.eta.agent.device.AgentTaskSurfaceMode,
+        val capturedAt: Long,
+        val capabilities: AgentToolCapabilities?,
+        val disabled: Set<String>,
+        val fileSystemTier: AgentFileSystemTier.Tier,
+    )
+
+    @Volatile
+    private var capabilitySnapshot: RunCapabilitySnapshot? = null
+
+    private fun runCapabilitySnapshot(): RunCapabilitySnapshot {
+        val surface = runSurface
+        val now = System.currentTimeMillis()
+        capabilitySnapshot?.let { cached ->
+            if (cached.surface == surface && now - cached.capturedAt < CAPABILITY_CACHE_TTL_MS) return cached
+        }
+        val fresh = RunCapabilitySnapshot(
+            surface = surface,
+            capturedAt = now,
+            capabilities = runCatching {
+                AgentToolCapabilities.capture(context).copy(
+                    virtualDisplay = surface == io.github.mangi.eta.agent.device.AgentTaskSurfaceMode.BACKGROUND,
+                )
+            }.getOrNull(),
+            disabled = runCatching { Prefs.disabledTools() }.getOrDefault(emptySet()),
+            // 与 AgentToolCatalog 的 toolsFor 同一套入参：总闸取生效值，命令执行取用户开关。
+            fileSystemTier = AgentFileSystemTier.of(
+                terminalTools = terminalToolsEnabled(),
+                shellTools = Prefs.isEnabled(Prefs.Keys.AGENT_SHELL_TOOLS),
+            ),
+        )
+        capabilitySnapshot = fresh
+        return fresh
     }
 
     override fun execute(toolCall: AgentModelClient.ToolCall): AgentModelClient.ToolResult {
@@ -852,7 +1109,7 @@ internal class AgentLocalTools(
             val route = selfSurface.route(
                 toolCall.name,
                 launchPackage = prepared?.app?.packageName?.takeIf {
-                    prepared?.intent?.component?.packageName == it
+                    prepared.intent?.component?.packageName == it
                 },
                 button = args.optString("button"),
                 waitPackage = args.optString("package_name").trim(),
@@ -994,12 +1251,19 @@ internal class AgentLocalTools(
                 return@runCatching textResult(errorResult("ASSISTANT_DELETED", "任务所属助手已删除，工具未执行"))
             }
             val args = JSONObject(toolCall.argumentsJson.ifBlank { "{}" })
-            if (AgentToolRequirements.find(toolCall.name) != null &&
+            val rootRequirement = AgentToolRequirements.find(toolCall.name)
+            if (rootRequirement != null && AgentToolRequirements.rootDenied(toolCall.name, args, rootAvailable())) {
+                RootAccess.awaitOrRetryIfPreviouslyGranted(context)
+            }
+            if (rootRequirement != null &&
                 AgentToolRequirements.rootDenied(toolCall.name, args, rootAvailable())
             ) {
                 return@runCatching textResult(errorResult("ROOT_REQUIRED", "此操作需要 Root 授权，本次未执行"))
             }
             if (virtualRouted(toolCall.name, route, args)) {
+                if (!rootAvailable()) {
+                    RootAccess.awaitOrRetryIfPreviouslyGranted(context)
+                }
                 if (!rootAvailable()) return@runCatching textResult(errorResult("ROOT_REQUIRED", "后台副屏需要 Root"))
                 return@runCatching when(toolCall.name) {
                     "start_virtual_session" -> textResult(io.github.mangi.eta.agent.device.VirtualDisplaySession.start(context,browserRunId).toString())
@@ -1046,6 +1310,7 @@ internal class AgentLocalTools(
             when (toolCall.name) {
                 "get_current_context" -> textResult(DeviceContextTool.current(context))
                 "text_to_speech" -> textResult(textToSpeech(args))
+                "translate" -> textResult(translate(args))
                 "search_apps" -> textResult(searchApps(args))
                 "launch_app" -> textResult(launchApp(prepared ?: prepareLaunchApp(args), route == AgentSelfAppSurface.Route.SELF_LAUNCH, args))
                 "inspect_virtual_backend" -> textResult(io.github.mangi.eta.agent.device.VirtualDisplayBackendBridge.inspect(context).toString())
@@ -1115,17 +1380,7 @@ internal class AgentLocalTools(
                 "skills_install_local" -> textResult(skillsInstallLocal(args))
                 AgentToolGroupCatalog.USE_GROUP -> textResult(useToolGroup(args))
                 AgentToolGroupCatalog.CALL -> invokeGroupedTool(args)
-                AgentToolSearchCatalog.SEARCH -> textResult(
-                    if (toolSearchEnabled()) {
-                        searchTools(args)
-                    } else {
-                        errorResult(
-                            code = "TOOL_SEARCH_DISABLED",
-                            message = "当前为按组渐进加载，tools_search 不可用；" +
-                                "请用 tools_use_group 打开所需工具组（见系统提示的组索引）。",
-                        )
-                    },
-                )
+                AgentToolSearchCatalog.SEARCH -> textResult(searchTools(args))
                 AgentSelfSettingsToolCatalog.GET_SETTINGS -> textResult(selfSettingsTool { selfSettingsTools.list() })
                 AgentSelfSettingsToolCatalog.SET_SETTINGS -> textResult(selfSettingsTool { selfSettingsTools.set(args) })
                 AgentSelfSettingsToolCatalog.MANAGE_MODELS -> textResult(selfSettingsTool { selfModelTools.execute(args) })
@@ -1135,6 +1390,7 @@ internal class AgentLocalTools(
                 // 是否被禁用由 groupToolPermissionError 的单工具兜底统一裁决，无需专用门禁。
                 AgentMediaSearchToolCatalog.SEARCH_MEDIA -> textResult(mediaSearchTools.execute(args))
                 AgentPickupCodeToolCatalog.PICKUP_CODE -> textResult(pickupCodeTools.execute(args))
+                AgentPickupRuleToolCatalog.PICKUP_RULE -> textResult(pickupRuleTools.execute(args))
                 AgentSelfAuthorTools.AUTHOR_TOOL -> textResult(selfAuthorTool { selfAuthorTools.execute(AgentSelfAuthorTools.AUTHOR_TOOL, args) ?: "" })
                 AgentSelfAuthorTools.LIST_TOOLS -> textResult(selfAuthorTool { selfAuthorTools.execute(AgentSelfAuthorTools.LIST_TOOLS, args) ?: "" })
                 else -> textResult(
@@ -1186,8 +1442,12 @@ internal class AgentLocalTools(
         if (!recipe.enabled) {
             return errorResult("RECIPE_DISABLED", "配方「$recipeName」已停用；用 eta_author_tool enable 启用它")
         }
-        // 需要 Root 的配方在无 Root 时不可执行（工具层本就不会暴露，这里是兜底）。
-        if (!rootAvailable() && store_RequiresRoot(recipe)) {
+        // 需要 Root 的配方在无 Root 时先复检历史授权，再按当前严格授权结果拒绝。
+        val recipeRequiresRoot = store_RequiresRoot(recipe)
+        if (recipeRequiresRoot && !rootAvailable()) {
+            RootAccess.awaitOrRetryIfPreviouslyGranted(context)
+        }
+        if (recipeRequiresRoot && !rootAvailable()) {
             return errorResult("ROOT_REQUIRED", "该配方需要 Root 权限；未授权前不要重复调用本工具")
         }
         // Root shell 步骤按命令本身判风险：配方名看不出它会执行什么。
@@ -1975,6 +2235,9 @@ internal class AgentLocalTools(
                 .toString()
         }
 
+        if (virtualDisplayEnabled() && requestedDisplay != CanvasRoutingPolicy.RequestedDisplay.MAIN && !rootAvailable()) {
+            RootAccess.awaitOrRetryIfPreviouslyGranted(context)
+        }
         val mainForegroundPkg = AgentAccessibilityService.current()?.currentPackageName(Display.DEFAULT_DISPLAY)
         val targetCanvas = CanvasRoutingPolicy.decideLaunchTarget(
             virtualDisplayEnabled = virtualDisplayEnabled(),
@@ -2064,6 +2327,9 @@ internal class AgentLocalTools(
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (!HookSupport.resolvesActivity(context, intent)) {
             return errorResult("NO_ACTIVITY", "没有应用可以处理该 URI")
+        }
+        if (virtualDisplayEnabled() && !rootAvailable()) {
+            RootAccess.awaitOrRetryIfPreviouslyGranted(context)
         }
         val resolvedPkg = context.packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName
         val mainForegroundPkg = AgentAccessibilityService.current()?.currentPackageName(Display.DEFAULT_DISPLAY)
@@ -2962,6 +3228,34 @@ internal class AgentLocalTools(
     private fun textResult(content: String): AgentModelClient.ToolResult =
         AgentModelClient.ToolResult(content)
 
+    /**
+     * 对话内翻译：文本直传翻译模型；带 path 时先按 `read_image` 的同一套规则取图
+     * （路径校验、大小限制、视频抽帧），把 data URL 交给翻译模型端到端识别并翻译。
+     */
+    private fun translate(args: JSONObject): String {
+        val text = args.optString("text").trim()
+        if (text.isBlank()) throw InvalidToolArgumentException("text is required")
+        if (text.length > 8_000) throw InvalidToolArgumentException("text is too long")
+        val executor = translateExecutor
+            ?: return errorResult(
+                "TRANSLATE_UNAVAILABLE",
+                "本次运行没有翻译能力；请提示用户在 设置 → 翻译模型 中配置翻译模型",
+            )
+        val path = args.optString("path").trim()
+        val imageReference = if (path.isBlank()) {
+            null
+        } else {
+            // 与 read_image 同一套取图规则（路径校验、大小限制、视频抽帧），但不要求终端/文件档位：
+            // 翻译图片本身不是文件管理操作。取图失败时原样透传 read_image 的错误码与提示。
+            val read = imageTools.readImage(JSONObject().put("path", path))
+            read.images.firstOrNull()?.reference ?: return read.content
+        }
+        val target = args.optString("target_language").trim()
+            // 与浮窗预设排序共用同一份「界面语言是否中文」判定（尊重 per-app 语言）。
+            .ifBlank { if (EtaScreenInterfaceLocale.isChinese(context)) "Chinese" else "English" }
+        return executor(text, target, imageReference)
+    }
+
     private data class ScreenPoint(val x: Int, val y: Int)
 
     private class InvalidToolArgumentException(message: String) : IllegalArgumentException(message)
@@ -3011,7 +3305,7 @@ internal class AgentLocalTools(
     private companion object {
         // 名单一律取自统一 taxonomy（AgentToolGroups / AgentDeviceToolCatalog），
         // 本地再抄一份必然漂移。这里只保留「派发给结构化设备执行器」的路由集合；
-        // semantic_search_media / pickup_code 有自己的门禁与执行路径，不参与结构化设备派发。
+        // semantic_search_media / pickup_code / pickup_rule 有自己的门禁与执行路径，不参与结构化设备派发。
         val DEVICE_TOOL_NAMES =
             io.github.mangi.eta.agent.model.AgentToolGroups.DEVICE_GROUP.toolNames +
                 io.github.mangi.eta.agent.model.AgentToolGroups.CALENDAR_GROUP.toolNames +
@@ -3019,11 +3313,14 @@ internal class AgentLocalTools(
                 (
                     io.github.mangi.eta.agent.model.AgentToolGroups.PERSONAL_GROUP.toolNames -
                         io.github.mangi.eta.agent.model.AgentMediaSearchToolCatalog.SEARCH_MEDIA -
-                        io.github.mangi.eta.agent.model.AgentPickupCodeToolCatalog.PICKUP_CODE
+                        io.github.mangi.eta.agent.model.AgentPickupCodeToolCatalog.PICKUP_CODE -
+                        io.github.mangi.eta.agent.model.AgentPickupRuleToolCatalog.PICKUP_RULE
                     )
         val MEMORY_TOOL_NAMES = setOf("memory_get", "memory_write")
         /** 允许 `display=main` 显式请求主屏的工具；其余 GUI 工具在后台模式一律副屏。 */
         val EXPLICIT_MAIN_TOOLS = setOf("launch_app", "press_key")
+        /** 执行侧能力快照的记忆时长；用户中途授权后回执最多滞后这么久。 */
+        const val CAPABILITY_CACHE_TTL_MS = 3_000L
     }
 }
 

@@ -8,6 +8,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.util.Log
+import io.github.mangi.eta.BuildConfig
 import io.github.mangi.eta.agent.pickup.rules.PickupWordRulePack
 import io.github.mangi.eta.agent.pickup.rules.PickupWordRuleRepository
 import io.github.mangi.eta.agent.pickup.rules.WordType
@@ -29,6 +30,11 @@ import kotlin.math.min
  * 4. 提取：从裁剪区识别结果提取取餐码（置信度排序，去重）。
  */
 class PickupTwoPassEngine(private val context: Context) {
+
+    /** 识别日志含取件码与屏幕文字，只在 debug 构建输出，发布版不进 logcat。 */
+    private fun debugLog(message: String) {
+        if (BuildConfig.DEBUG) Log.d("RecognitionMonitor", message)
+    }
 
     data class Blk(
         val text: String,
@@ -133,6 +139,8 @@ class PickupTwoPassEngine(private val context: Context) {
 
         // ═══ 类型判定：餐食 or 快递 ═══
         val foodWords = pack.enabledWords(WordType.FOOD)
+        // 「取件 / 快递」由 PickupWordRuleRepository 的一次性迁移补进旧规则包；
+        // 迁移完成后这里完全尊重用户词表，停用/删除即真正生效。
         val expressWords = pack.enabledWords(WordType.EXPRESS)
         val auxiliaryWords = pack.enabledWords(WordType.AUXILIARY)
         val foodHits = findKeywordBlocks(pass1Lines, foodWords)
@@ -149,12 +157,10 @@ class PickupTwoPassEngine(private val context: Context) {
         }
         val activeWords = if (isExpressPage) expressWords else foodWords
         val keywordHits = if (isExpressPage) expressHits else foodHits
-        Log.d(
-            "RecognitionMonitor",
+        debugLog(
             "词汇引擎类型判定: ${if (isExpressPage) "快递" else "餐食"} (餐食命中=${foodHits.size}, 快递命中=${expressHits.size}, 快递专属=${specificExpressHits.size}, 辅助锚点=${auxiliaryWords.size})",
         )
-        Log.d(
-            "RecognitionMonitor",
+        debugLog(
             "词汇引擎关键词: ${keywordHits.joinToString { hit -> "${hit.keyword}@[${hit.block.rect.left},${hit.block.rect.top}]" }}",
         )
 
@@ -206,8 +212,7 @@ class PickupTwoPassEngine(private val context: Context) {
             } else {
                 planned
             }
-            Log.d(
-                "RecognitionMonitor",
+            debugLog(
                 "词汇引擎裁剪区: [${cropRect.left},${cropRect.top},${cropRect.right},${cropRect.bottom}] 锚点=${group.minByOrNull { it.block.rect.top }?.block?.text}",
             )
 
@@ -279,8 +284,7 @@ class PickupTwoPassEngine(private val context: Context) {
                     score = scoreCandidate(c, anchor, cropInfo, bitmap.height, activeWords),
                 )
                 codes.add(c)
-                Log.d(
-                    "RecognitionMonitor",
+                debugLog(
                     "词汇引擎提取: code=${c.code} conf=${c.confidence} slogan=${sl ?: "无"}",
                 )
             }
@@ -302,8 +306,7 @@ class PickupTwoPassEngine(private val context: Context) {
 
         // 页面级裁决：默认只留主候选，抑制「数据一杂就多框」（全部候选仍保留在 codes 中供诊断）
         val selectedCodes = selectCodes(dedupCodes)
-        Log.d(
-            "RecognitionMonitor",
+        debugLog(
             "候选裁决: 全部=${dedupCodes.joinToString { "${it.code}(分${it.score}/簇${it.clusterIndex})" }} " +
                 "→ 选中=${selectedCodes.joinToString { it.code }}",
         )
@@ -702,19 +705,31 @@ class PickupTwoPassEngine(private val context: Context) {
             val text = block.text.replace(" ", "").replace("\n", "")
             if (CONTACT_CONTEXT_WORDS.any { text.contains(it) }) continue
             if (mobileFull.containsMatchIn(text)) continue
+            val blockCandidates = mutableListOf<Pair<String, Float>>()
             if (text.isNotBlank() && shortPickupNum.matches(text) && text.toInt() !in 1900..2099) {
-                result.add(text to block.confidence)
-                continue
+                blockCandidates.add(text to block.confidence)
+            } else {
+                if (text.count { it.isDigit() } > 12) continue
+                for (p in listOf(digit, alnum, queue, slogan)) {
+                    val m = p.find(text) ?: continue
+                    val v = m.value
+                    if (timeLike.matches(v) || dateLike.matches(v) || phoneLike.matches(v)) continue
+                    if (v.length == 4 && v.all { it.isDigit() } && v.toInt() in 1900..2099) continue
+                    if (v.all { it.isLetter() } && v.length <= 6) continue
+                    blockCandidates.add(v to block.confidence)
+                }
             }
-            if (text.count { it.isDigit() } > 12) continue
-            for (p in listOf(digit, alnum, queue, slogan)) {
-                val m = p.find(text) ?: continue
-                val v = m.value
-                if (timeLike.matches(v) || dateLike.matches(v) || phoneLike.matches(v)) continue
-                if (v.length == 4 && v.all { it.isDigit() } && v.toInt() in 1900..2099) continue
-                if (v.all { it.isLetter() } && v.length <= 6) continue
-                result.add(v to block.confidence)
+            // 同一行里互相包含的候选只保留最长者：OCR 会把「D2-2-2295」同时切成
+            // 数字段「2295」与字母段「D2」，两者置信度相同，先入列的数字段会被
+            // maxByOrNull 选中，取件码就只剩半截。独立候选（如另一串订单号）不受影响。
+            val deduped = blockCandidates.filterNot { candidate ->
+                blockCandidates.any { other ->
+                    other !== candidate &&
+                        other.first.length > candidate.first.length &&
+                        other.first.contains(candidate.first, ignoreCase = true)
+                }
             }
+            result.addAll(deduped)
         }
         return result
     }
@@ -771,7 +786,7 @@ class PickupTwoPassEngine(private val context: Context) {
     companion object {
         fun defaultBrandNames(): List<String> = DEFAULT_BRANDS.map { it.first }
 
-        private val AMBIGUOUS_EXPRESS_KEYWORDS = setOf("请凭", "本人", "待取", "取货码")
+        private val AMBIGUOUS_EXPRESS_KEYWORDS = setOf("请凭", "本人", "待取", "取货码", "取件")
         private val FOOD_CONTEXT_WORDS = listOf("外卖", "取餐", "取茶", "餐号")
         const val TAG = "PickupTwoPassEngine"
         private const val MAX_CODES = 20

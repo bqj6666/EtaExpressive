@@ -109,10 +109,16 @@ data class PickupWordRulePack(
             "准备", "准备完毕", "已准备", "喜欢您再来",
         )
 
-        /** 默认快递定位词 */
+        /**
+         * 默认快递定位词。
+         *
+         * 「取件」「快递」是短信通知和取件页最常见的两种说法（如「凭「D2-2-2295」到
+         * 一期综合楼服务点顺丰旁取件」未必出现「取件码」三字）；它们只参与定位，
+         * 是否判为快递页仍由 [PickupTwoPassEngine] 的类型判定结合餐食上下文裁决。
+         */
         val DEFAULT_EXPRESS_KEYWORDS = listOf(
             "取件码", "取件口令", "丰巢", "驿站", "快递柜", "取货码",
-            "到站包裹",
+            "到站包裹", "取件", "快递",
         )
 
         /** 默认辅助锚点词（仅扩大框选范围，非定位词汇） */
@@ -190,22 +196,16 @@ class PickupWordRuleRepository(private val context: Context) {
     private val rulesDir = File(context.filesDir, "rules").apply { mkdirs() }
     private val ruleFile = File(rulesDir, "pickup_word_rules.json")
 
+    /** 旧安装补齐「取件 / 快递」两个内置强信号的一次性标记。 */
+    private val expressDefaultsMarker = File(rulesDir, ".pickup_word_rules_express_v2")
+
     @Volatile
     private var cache: PickupWordRulePack? = null
 
     suspend fun load(): PickupWordRulePack = withContext(Dispatchers.IO) {
         // 各二级页和识别路由持有不同实例，读取磁盘以立即使用其他入口保存的规则。
         synchronized(FILE_LOCK) {
-            runCatching {
-                if (!ruleFile.exists()) {
-                    PickupWordRulePack.empty().also { saveBlocking(it) }
-                } else {
-                    PickupWordRulePack.fromJson(JSONObject(ruleFile.readText()))
-                }
-            }.getOrElse {
-                Log.e(TAG, "词汇规则包损坏，回退默认", it)
-                PickupWordRulePack.empty().also(::saveBlocking)
-            }.also { cache = it }
+            readBlocking().also { cache = it }
         }.also { pack ->
             Log.d(
                 "RecognitionMonitor",
@@ -220,17 +220,76 @@ class PickupWordRuleRepository(private val context: Context) {
         cache = draft
     }
 
+    /**
+     * 串行化更新某一组定位词：文件锁内读盘、变换、写回。
+     *
+     * 规则页与 Agent 工具都会改定位词；整包 `save()` 会让后写者吞掉先写者的改动。
+     */
+    suspend fun update(
+        type: WordType,
+        transform: (List<PickupWordRule>) -> List<PickupWordRule>,
+    ): PickupWordRulePack = withContext(Dispatchers.IO + NonCancellable) {
+        synchronized(FILE_LOCK) {
+            val current = readBlocking()
+            val words = when (type) {
+                WordType.FOOD -> current.foodKeywords
+                WordType.EXPRESS -> current.expressKeywords
+                WordType.AUXILIARY -> current.auxiliaryKeywords
+            }
+            val next = when (type) {
+                WordType.FOOD -> current.copy(foodKeywords = transform(words))
+                WordType.EXPRESS -> current.copy(expressKeywords = transform(words))
+                WordType.AUXILIARY -> current.copy(auxiliaryKeywords = transform(words))
+            }.copy(updatedAt = System.currentTimeMillis())
+            saveBlocking(next)
+            cache = next
+            next
+        }
+    }
+
     /** 只更新品牌特征词，保留其他页面保存的定位词和品牌表。 */
     suspend fun saveBrandFeatures(rules: List<BrandFeatureRule>): PickupWordRulePack = withContext(Dispatchers.IO + NonCancellable) {
         synchronized(FILE_LOCK) {
-            val current = if (ruleFile.exists()) {
-                PickupWordRulePack.fromJson(JSONObject(ruleFile.readText()))
-            } else PickupWordRulePack.empty()
-            current.copy(brandFeatures = rules, updatedAt = System.currentTimeMillis()).also {
+            readBlocking().copy(brandFeatures = rules, updatedAt = System.currentTimeMillis()).also {
                 saveBlocking(it)
                 cache = it
             }
         }
+    }
+
+    /** 文件锁内读取并执行一次旧数据补齐；解析失败回退默认包。 */
+    private fun readBlocking(): PickupWordRulePack {
+        val pack = runCatching {
+            if (!ruleFile.exists()) {
+                PickupWordRulePack.empty().also { saveBlocking(it) }
+            } else {
+                PickupWordRulePack.fromJson(JSONObject(ruleFile.readText()))
+            }
+        }.getOrElse {
+            Log.e(TAG, "词汇规则包损坏，回退默认", it)
+            PickupWordRulePack.empty().also(::saveBlocking)
+        }
+        return migrateExpressDefaultsLocked(pack)
+    }
+
+    /**
+     * 旧安装的快递定位词里没有「取件 / 快递」，而短信与取件页常只写这两个词。
+     * 一次性补齐后写标记：用户之后主动删除它们时不会被反复加回。
+     */
+    private fun migrateExpressDefaultsLocked(pack: PickupWordRulePack): PickupWordRulePack {
+        if (expressDefaultsMarker.exists()) return pack
+        val existing = pack.expressKeywords.mapTo(mutableSetOf()) { it.word }
+        val missing = EXPRESS_DEFAULTS_V2.filterNot { it in existing }
+        val migrated = if (missing.isEmpty()) {
+            pack
+        } else {
+            pack.copy(
+                expressKeywords = pack.expressKeywords + missing.map { PickupWordRule(word = it) },
+            ).also(::saveBlocking)
+        }
+        runCatching { expressDefaultsMarker.writeText("1") }
+            .onFailure { Log.w(TAG, "定位词迁移标记写入失败", it) }
+        return migrated
     }
 
     fun current(): PickupWordRulePack? = cache
@@ -262,6 +321,9 @@ class PickupWordRuleRepository(private val context: Context) {
     companion object {
         private const val TAG = "PickupWordRuleRepo"
         private val FILE_LOCK = Any()
+
+        /** v2 新增的快递强信号：旧安装一次性补齐，之后完全尊重用户词表。 */
+        private val EXPRESS_DEFAULTS_V2 = listOf("取件", "快递")
         private val _changes = MutableStateFlow(0L)
         val changes = _changes.asStateFlow()
     }

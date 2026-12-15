@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import io.github.libxposed.service.XposedService
 import io.github.mangi.eta.agent.capture.AssistantScreenshotBackend
 import io.github.mangi.eta.agent.device.AgentTaskSurface
+import io.github.mangi.eta.data.model.ReasoningEffort
 
 /**
  * 模块配置中枢。
@@ -89,21 +90,27 @@ internal object Prefs {
         const val AGENT_DISABLED_TOOLS = "agent_disabled_tools"
 
         /**
-         * 渐进加载模式（三档；对齐 ZCode「工具搜索」设置的语义）：
-         * - [TOOL_LOADING_MODE_SEARCH]：按工具渐进：延迟组 + tools_search 关键词搜索，
-         *   命中即解锁所属组（单工具粒度最省 token）；高频组经会话级原生集合仍走原生
-         *   schema（见 [nativeGroups]），其余延迟组一律经 `tool_call` 转发；
-         * - [TOOL_LOADING_MODE_GROUP]：按组渐进（最初行为）：延迟组只能经
-         *   tools_use_group 整组打开，不下发 tools_search；
+         * 渐进加载模式（两档；对齐 ZCode「工具搜索」设置的语义）：
+         * - [TOOL_LOADING_MODE_SEARCH]：延迟组 + tools_search 关键词搜索，命中即解锁
+         *   所属组；高频组经会话级原生集合仍走原生 schema（见 [nativeGroups]），其余
+         *   延迟组一律经 `tool_call` 转发。组加载只列名字，参数按工具用
+         *   `tools_use_group(tool=...)` 读取。
          * - [TOOL_LOADING_MODE_OFF]：发送完整工具目录（所有延迟组视为已打开、MCP 全量）。
-         * 原来的 suffix 档（缓存优先）已并入 search/group：转发回执与原生组集合对三档
-         * 生效，off 档保持全量。新建会话生效；当前会话在上下文压缩后生效——见
-         * [resolveToolLoadingMode] 的会话锁定与 [unlockToolLoadingModeAtCompaction]。
+         * 已退役的 group 档（只按组索引发现）与 suffix 档（缓存优先）都并入 search：
+         * 二者都是它的真子集（同样的转发回执 + 原生组集合，只少一个工具级搜索）。
+         * 新建会话生效；当前会话在上下文压缩后生效——见 [resolveToolLoadingMode]
+         * 的会话锁定与 [unlockToolLoadingModeAtCompaction]。
          */
         const val AGENT_TOOL_LOADING_MODE = "agent_tool_loading_mode"
         const val TOOL_LOADING_MODE_SEARCH = "search"
-        const val TOOL_LOADING_MODE_GROUP = "group"
         const val TOOL_LOADING_MODE_OFF = "off"
+
+        /**
+         * 已退役的 group 档值：只由 [toolLoadingMode] 的读时迁移映射到
+         * [TOOL_LOADING_MODE_SEARCH]，不回写，回滚旧版仍认识原值。
+         * 两档合并后它只剩「不下发 tools_search」这一个差别，不值得独立成档。
+         */
+        const val TOOL_LOADING_MODE_GROUP = "group"
 
         /**
          * 已退役的 suffix 档值：只由 [toolLoadingMode] 的读时迁移映射到
@@ -123,7 +130,7 @@ internal object Prefs {
         const val TOOL_LOADING_MODE_RECHECK = "agent_tool_loading_mode_recheck"
 
         /**
-         * 会话级原生工具组集合（search/group 档共用）；三者一起构成单槽快照，会话 id 不匹配即视为未初始化。
+         * 会话级原生工具组集合（渐进档共用）；三者一起构成单槽快照，会话 id 不匹配即视为未初始化。
          * 与 [TOOL_LOADING_MODE_ACTIVE] 同样是「只记住当前会话」的既有模式，不引新表。
          */
         const val NATIVE_GROUPS_CONVERSATION = "agent_native_groups_conversation"
@@ -250,6 +257,8 @@ internal object Prefs {
          */
         const val AGENT_CONFIRM_DANGEROUS_TOOLS = "agent_confirm_dangerous_tools"
         const val AGENT_THINKING_ENABLED = "agent_thinking_enabled"
+        /** 新草稿的默认思考深度；不参与既有会话的运行授权裁决。 */
+        const val AGENT_DEFAULT_REASONING_EFFORT = "agent_default_reasoning_effort"
         const val AGENT_RUNTIME_CONFIG_JSON = "agent_runtime_config_json"
         const val AGENT_AUTO_COMPRESS_ENABLED = "agent_auto_compress_enabled"
         const val AGENT_COMPRESS_MODEL_PROVIDER_ID = "agent_compress_model_provider_id"
@@ -362,6 +371,19 @@ internal object Prefs {
         // 回收站留存天数：字符串存储（"7"/"30"/"90"/"never"），与 eta_set_settings 的
         // CHOICE 写入路径共用一个格式；解析统一走 [trashRetentionDays]。
         const val TRASH_RETENTION_DAYS = "trash_retention_days"
+        /**
+         * 主页落点模式（两档，见 [homeDispatchMode]）：
+         * - [HOME_DISPATCH_MODE_CONSOLE]：主页即调度台（现默认）——冷启动与回到主页自动落到
+         *   调度台会话，顶栏右槽走「新建 / 回调度台 / 清空主会话」三分流；
+         * - [HOME_DISPATCH_MODE_CHAT]：普通会话主页——取消自动复位，顶栏右槽回到「新建对话」。
+         * 调度台本身在两档下都照常补种、置顶并受不可删除保护，派发能力不受影响。
+         *
+         * 只由 App 进程 UI 消费，不加入 [LOCAL_AGENT_KEYS]：那张表决定的是「哪些键要回写
+         * LSPosed 远端给 Hook 进程」，本键与 Hook 无关。
+         */
+        const val HOME_DISPATCH_MODE = "home_dispatch_mode"
+        const val HOME_DISPATCH_MODE_CONSOLE = "dispatch_console"
+        const val HOME_DISPATCH_MODE_CHAT = "new_conversation"
 
         /**
          * 全部布尔开关及其默认值。
@@ -548,6 +570,17 @@ internal object Prefs {
     }
 
 
+    /** 默认深度只接受非 OFF 档；关闭新草稿推理仍由 AGENT_THINKING_ENABLED 表达（设置页已与深度合并为同一行）。 */
+    fun defaultReasoningEffort(): ReasoningEffort = defaultReasoningEffort(localAgent ?: remote)
+
+    fun defaultReasoningEffort(preferences: SharedPreferences?): ReasoningEffort {
+        val raw = runCatching {
+            preferences?.getString(Keys.AGENT_DEFAULT_REASONING_EFFORT, null)
+        }.getOrNull()
+        return ReasoningEffort.fromWireValue(raw)?.takeUnless { it == ReasoningEffort.OFF }
+            ?: ReasoningEffort.DEFAULT
+    }
+
     /**
      * 系统助手唤起方式。只由 App 进程的入口浮窗消费，读取本地 Agent 配置；
      * 缺少配置时保持历史行为（键盘输入）。
@@ -586,6 +619,23 @@ internal object Prefs {
         }.getOrNull() ?: legacyDefault
         return PowerAssistantTarget.resolve(persistedValue, legacyTakeover)
     }
+
+    /**
+     * 用户是否显式选过电源键助理目标。
+     *
+     * 缺省值 OEM 只表示「没有配置」，不等于用户主动选择了「系统默认」。
+     * [powerAssistantTarget] 把两者都解析成 [PowerAssistantTarget.OEM]，但系统助理恢复
+     * 只能由后者触发：否则每次开机对账都会把用户手动设为默认助理的 Eta/Gemini 清掉。
+     * 旧版布尔开关存在时同样视为显式选择（旧 UI 只会在用户操作后写入）。
+     */
+    fun hasExplicitPowerAssistantTarget(): Boolean = hasExplicitPowerAssistantTarget(remote)
+
+    fun hasExplicitPowerAssistantTarget(preferences: SharedPreferences?): Boolean =
+        runCatching {
+            preferences != null &&
+                (preferences.contains(Keys.POWER_KEY_ASSISTANT_TARGET) ||
+                    preferences.contains(Keys.POWER_KEY_TAKEOVER))
+        }.getOrDefault(false)
 
     /**
      * UI 进程获取可写的 RemotePreferences。
@@ -653,13 +703,13 @@ internal object Prefs {
     /**
      * 渐进加载模式的用户偏好值；见 [Keys.AGENT_TOOL_LOADING_MODE]。
      *
-     * 读时迁移：存量 suffix 档映射到 search——search 是它的超集（同样的 `tool_call`
-     * 转发回执 + 会话级原生组集合，还多一个工具级搜索）。与 [toolReviewMode] 同一套
-     * 约定：退役值不回写，回滚旧版仍认识原值。
+     * 读时迁移：存量 group 与 suffix 档都映射到 search——search 是它们的超集
+     * （同样的 `tool_call` 转发回执 + 会话级原生组集合，还多一个工具级搜索）。
+     * 与 [toolReviewMode] 同一套约定：退役值不回写，回滚旧版仍认识原值。
      */
     fun toolLoadingMode(): String =
         when (val mode = getString(Keys.AGENT_TOOL_LOADING_MODE, Keys.TOOL_LOADING_MODE_SEARCH)) {
-            Keys.TOOL_LOADING_MODE_SUFFIX -> Keys.TOOL_LOADING_MODE_SEARCH
+            Keys.TOOL_LOADING_MODE_SUFFIX, Keys.TOOL_LOADING_MODE_GROUP -> Keys.TOOL_LOADING_MODE_SEARCH
             else -> mode
         }
 
@@ -668,7 +718,7 @@ internal object Prefs {
     }
 
     /**
-     * 本会话锁定的渐进加载模式（三档，见 [Keys.AGENT_TOOL_LOADING_MODE]）。
+     * 本会话锁定的渐进加载模式（两档，见 [Keys.AGENT_TOOL_LOADING_MODE]）。
      *
      * ZCode 的语义是「新建会话或恢复会话时生效，当前会话保持原设置」：
      * 首次在某个会话上 run 时把用户偏好锁定到该会话 id，之后同一会话一律用锁定值，
@@ -696,7 +746,7 @@ internal object Prefs {
      * 收益恰恰随历史长度增长（一次前缀重写＝整段历史按未缓存价重付）。压缩本来就要重付整段
      * 历史，此时换档只额外损失 tools+system 那几 k，比任何其它时机都便宜。
      *
-     * 同时作废原生组快照：换档后旧集合不再适用，留在 search/group 档也该按压缩后的历史重新播种。
+     * 同时作废原生组快照：换档后旧集合不再适用，留在渐进档也该按压缩后的历史重新播种。
      * 只放开「用户已经改过的设置」，不自动升档——默认 search 的会话行为完全不变。
      * 本 run 不受影响：档位与原生组在 run 开始时就已取定。
      */
@@ -711,14 +761,10 @@ internal object Prefs {
     fun toolLoadingFullCatalog(conversationId: String): Boolean =
         resolveToolLoadingMode(conversationId) == Keys.TOOL_LOADING_MODE_OFF
 
-    /** 本会话是否下发 tools_search（仅按工具档；按组档走 tools_use_group 整组打开）。 */
-    fun toolLoadingSearchEnabled(conversationId: String): Boolean =
-        resolveToolLoadingMode(conversationId) == Keys.TOOL_LOADING_MODE_SEARCH
-
     /**
-     * 本会话是否走「原生组集合 + 转发回执」的缓存优先路径（search/group 档共用，off 档为 false）。
+     * 本会话是否走「原生组集合 + 转发回执」的缓存优先路径（渐进档共用，off 档为 false）。
      *
-     * run 执行器与 AgentModelClient 各自内联同一判定并额外排除 preset；本函数是三档
+     * run 执行器与 AgentModelClient 各自内联同一判定并额外排除 preset；本函数是档位
      * 语义的命名锚点，供测试与将来的调用方使用。
      */
     fun toolLoadingSuffixMode(conversationId: String): Boolean =
@@ -850,6 +896,24 @@ internal object Prefs {
     fun trashRetentionDays(stored: String): Int = when (stored.trim().lowercase()) {
         "never", "0" -> 0
         else -> stored.trim().toIntOrNull()?.coerceIn(1, 3650) ?: DEFAULT_TRASH_RETENTION_DAYS
+    }
+
+    /**
+     * 主页落点模式（见 [Keys.HOME_DISPATCH_MODE]）；缺失与非法值一律回落到调度台档（现状默认）。
+     *
+     * 直读 localAgent 而不用 [getString]：后者的语义是「本地没写过就回落到 LSPosed 远端」，
+     * 而本键是 App 独占的 UI 开关，远端里的同名旧值不该影响主页落点。调用点含非 suspend 的
+     * 启动水合路径（它决定冷启动落谁），所以必须保持同步读。
+     */
+    fun homeDispatchMode(): String =
+        if (localAgent?.getString(Keys.HOME_DISPATCH_MODE, null) == Keys.HOME_DISPATCH_MODE_CHAT) {
+            Keys.HOME_DISPATCH_MODE_CHAT
+        } else {
+            Keys.HOME_DISPATCH_MODE_CONSOLE
+        }
+
+    fun setHomeDispatchMode(mode: String) {
+        putString(Keys.HOME_DISPATCH_MODE, mode)
     }
 
     /**

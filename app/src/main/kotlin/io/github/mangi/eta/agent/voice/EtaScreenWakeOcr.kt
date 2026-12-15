@@ -12,6 +12,8 @@ package io.github.mangi.eta.agent.voice
 
 import android.content.Context
 import io.github.mangi.eta.agent.accessibility.AgentAccessibilityService.UiNode
+import io.github.mangi.eta.agent.ocr.TraditionalOcrScene
+import io.github.mangi.eta.agent.ocr.TraditionalOcrSettings
 import io.github.mangi.eta.agent.pickup.PickupCodeExtractor
 import io.github.mangi.eta.agent.pickup.ocr.PickupOcrEngine
 
@@ -123,6 +125,17 @@ internal object EtaScreenWakeOcr {
         accessibilityText
             ?.takeIf { it.trim().length >= MIN_ACCESSIBILITY_TEXT_LENGTH }
             ?.let { return it }
+        // 短文本也可能是完整结论（取码页常常只有「取餐码 A123」几行字）：已经命中
+        // 一个强词时直接采用，不再为补充上下文把 chips 的亮相拖到 OCR 超时上限。
+        accessibilityText
+            ?.takeIf { accessibilityTextIsConclusive(it) }
+            ?.let { return it }
+
+        // 应用级传统 OCR 关闭时不再截屏识别：只保留无障碍文字，排序退回固定顺序 + 频次
+        // （该入口本身没有视觉模型链路，不存在「视觉兜底」）。
+        if (!TraditionalOcrSettings.isEnabledFor(context, TraditionalOcrScene.WAKE_SCREEN)) {
+            return accessibilityText
+        }
 
         // 无障碍树文字不够（WebView / Canvas / 图片页）才走 OCR。
         // 命中后写缓存供「记取码」复用——这正是「一次识别、两处复用」的落点。
@@ -197,6 +210,18 @@ internal object EtaScreenWakeOcr {
 
     /** 节点快照的遍历上限，供调用方一次性查询用。 */
     fun accessibilityNodeLimit(): Int = ACCESSIBILITY_NODE_LIMIT
+
+    /**
+     * 无障碍文本虽短、但已足以确定一个预设（命中强词或两枚弱词）。
+     *
+     * 判据直接复用 [EtaScreenPresetHints] 的打分门槛，避免「短文本是否够用」出现两套口径。
+     * 翻译的形状判据需要 20 个以上字母，短文本不会被误判；这里不必传界面语言。
+     */
+    fun accessibilityTextIsConclusive(text: String): Boolean {
+        if (text.isBlank()) return false
+        return EtaScreenPresetHints.scores(text).values
+            .any { score -> score >= EtaScreenPresetHints.HIT_MIN_SCORE }
+    }
 }
 
 /**

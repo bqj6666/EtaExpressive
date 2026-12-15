@@ -131,6 +131,7 @@ class EtaDatabaseMigrationTest {
             assertEquals(emptyList<RuntimeInFlightRunEntity>(), inFlightRuns)
             assertEquals(listOf("mcp-1"), mcpServers.map { it.id })
             assertEquals(null, mcpServers.single().toolsExpireAt)
+            assertEquals(null, mcpServers.single().toolsTruncationReason)
             assertEquals(null, provider.models.first().contextWindowOverride)
             assertEquals(null, provider.models.first().reasoningOverride)
             assertEquals(null, provider.models.first().reasoningCapabilitiesOverride)
@@ -140,6 +141,184 @@ class EtaDatabaseMigrationTest {
             )
         } finally {
             database.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun migration42To43PreservesMcpRowsAndDefaultsTruncationToNull() {
+        val context = RuntimeEnvironment.getApplication() as Context
+        val databaseName = "migration-42-43-${UUID.randomUUID()}.db"
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(databaseName)
+                .callback(
+                    object : SupportSQLiteOpenHelper.Callback(42) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL(
+                                "CREATE TABLE mcp_servers (" +
+                                    "id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, " +
+                                    "enabled INTEGER NOT NULL, protocol_mode TEXT NOT NULL, " +
+                                    "authorization_type TEXT NOT NULL, tools_json TEXT NOT NULL, " +
+                                    "enabled_tool_names_json TEXT NOT NULL, always_load INTEGER NOT NULL, " +
+                                    "created_at INTEGER NOT NULL, sort_order INTEGER NOT NULL, " +
+                                    "last_refreshed_at INTEGER, last_protocol_version TEXT, tools_expire_at INTEGER)",
+                            )
+                            db.execSQL(
+                                "INSERT INTO mcp_servers (id, name, url, enabled, protocol_mode, " +
+                                    "authorization_type, tools_json, enabled_tool_names_json, always_load, " +
+                                    "created_at, sort_order, last_refreshed_at, last_protocol_version, tools_expire_at) " +
+                                    "VALUES ('mcp-keep', '保留的服务器', 'https://example.com/mcp', 1, 'auto', " +
+                                    "'none', '[{\"name\":\"search\"}]', '[\"search\"]', 1, 7, 3, 11, " +
+                                    "'2026-07-28', 99)",
+                            )
+                        }
+
+                        override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    },
+                )
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            EtaDatabase.MIGRATION_42_43.migrate(db)
+            EtaDatabase.MIGRATION_42_43.migrate(db)
+            db.query(
+                "SELECT name, tools_json, enabled_tool_names_json, always_load, created_at, sort_order, " +
+                    "last_refreshed_at, last_protocol_version, tools_expire_at, tools_truncation_reason " +
+                    "FROM mcp_servers WHERE id = 'mcp-keep'",
+            ).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("保留的服务器", cursor.getString(0))
+                assertEquals("[{\"name\":\"search\"}]", cursor.getString(1))
+                assertEquals("[\"search\"]", cursor.getString(2))
+                assertEquals(1, cursor.getInt(3))
+                assertEquals(7L, cursor.getLong(4))
+                assertEquals(3, cursor.getInt(5))
+                assertEquals(11L, cursor.getLong(6))
+                assertEquals("2026-07-28", cursor.getString(7))
+                assertEquals(99L, cursor.getLong(8))
+                assertTrue(cursor.isNull(9))
+            }
+            db.execSQL(
+                "UPDATE mcp_servers SET tools_truncation_reason = 'cursor_loop' WHERE id = 'mcp-keep'",
+            )
+            db.query("SELECT tools_truncation_reason FROM mcp_servers WHERE id = 'mcp-keep'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("cursor_loop", cursor.getString(0))
+            }
+        } finally {
+            helper.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun migration43To44AddsChunkTableWithoutChangingMcpRows() {
+        val context = RuntimeEnvironment.getApplication() as Context
+        val databaseName = "migration-43-44-${UUID.randomUUID()}.db"
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(databaseName)
+                .callback(
+                    object : SupportSQLiteOpenHelper.Callback(43) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL(
+                                "CREATE TABLE mcp_servers (" +
+                                    "id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, " +
+                                    "enabled INTEGER NOT NULL, protocol_mode TEXT NOT NULL, " +
+                                    "authorization_type TEXT NOT NULL, tools_json TEXT NOT NULL, " +
+                                    "enabled_tool_names_json TEXT NOT NULL, always_load INTEGER NOT NULL, " +
+                                    "created_at INTEGER NOT NULL, sort_order INTEGER NOT NULL, " +
+                                    "last_refreshed_at INTEGER, last_protocol_version TEXT, tools_expire_at INTEGER, " +
+                                    "tools_truncation_reason TEXT)",
+                            )
+                            db.execSQL(
+                                "INSERT INTO mcp_servers (id, name, url, enabled, protocol_mode, " +
+                                    "authorization_type, tools_json, enabled_tool_names_json, always_load, " +
+                                    "created_at, sort_order, last_refreshed_at, last_protocol_version, " +
+                                    "tools_expire_at, tools_truncation_reason) VALUES " +
+                                    "('mcp-keep', '保留的服务器', 'https://example.com/mcp', 1, 'auto', " +
+                                    "'none', '[{\"name\":\"search\"}]', '[\"search\"]', 1, 7, 3, 11, " +
+                                    "'2026-07-28', 99, 'cursor_loop')",
+                            )
+                        }
+
+                        override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    },
+                )
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            db.execSQL("PRAGMA foreign_keys = ON")
+            EtaDatabase.MIGRATION_43_44.migrate(db)
+            EtaDatabase.MIGRATION_43_44.migrate(db)
+            db.query(
+                "SELECT name, tools_json, tools_truncation_reason FROM mcp_servers WHERE id = 'mcp-keep'",
+            ).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("保留的服务器", cursor.getString(0))
+                assertEquals("[{\"name\":\"search\"}]", cursor.getString(1))
+                assertEquals("cursor_loop", cursor.getString(2))
+            }
+            db.execSQL(
+                "INSERT INTO mcp_server_tool_chunks (server_id, chunk_index, content) " +
+                    "VALUES ('mcp-keep', 0, 'chunk')",
+            )
+            db.execSQL("DELETE FROM mcp_servers WHERE id = 'mcp-keep'")
+            db.query("SELECT COUNT(*) FROM mcp_server_tool_chunks").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(0, cursor.getInt(0))
+            }
+        } finally {
+            helper.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun migration44To45AddsDurationColumnIdempotently() {
+        val context = RuntimeEnvironment.getApplication() as Context
+        val databaseName = "migration-44-45-${UUID.randomUUID()}.db"
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(databaseName)
+                .callback(
+                    object : SupportSQLiteOpenHelper.Callback(44) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL(
+                                "CREATE TABLE conversation_messages (" +
+                                    "id TEXT NOT NULL PRIMARY KEY, conversation_id TEXT NOT NULL, " +
+                                    "sort_index INTEGER NOT NULL, type TEXT NOT NULL, content TEXT NOT NULL, " +
+                                    "generated_at_millis INTEGER)",
+                            )
+                            db.execSQL(
+                                "INSERT INTO conversation_messages " +
+                                    "(id, conversation_id, sort_index, type, content, generated_at_millis) " +
+                                    "VALUES ('assistant-1', 'conv-1', 0, 'assistant', '保留的回复', 1800000000000)",
+                            )
+                        }
+
+                        override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    },
+                )
+                .build(),
+        )
+        try {
+            val db = helper.writableDatabase
+            EtaDatabase.MIGRATION_44_45.migrate(db)
+            EtaDatabase.MIGRATION_44_45.migrate(db)
+            db.query(
+                "SELECT content, generated_at_millis, duration_ms FROM conversation_messages WHERE id = 'assistant-1'",
+            ).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("保留的回复", cursor.getString(0))
+                assertEquals(1_800_000_000_000L, cursor.getLong(1))
+                assertTrue(cursor.isNull(2))
+            }
+        } finally {
+            helper.close()
             context.deleteDatabase(databaseName)
         }
     }

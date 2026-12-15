@@ -21,6 +21,22 @@ internal class AgentTraceFormatter(
             AgentAppContext.resolve()?.resources?.getQuantityString(resId, quantity, value)
         }.getOrNull() ?: String.format(fallback, value)
 
+    /**
+     * 应用界面是否为中文，判据沿用 [EtaScreenInterfaceLocale]：取应用资源实际解析出的
+     * locale（per-app 语言优先），而不是系统语言。纯 JVM 单测无 Context 时回退到中文基准
+     * 文案（与 [localizedText] 的回退契约一致），故这里也判为中文。
+     */
+    private fun interfaceIsChinese(): Boolean {
+        val language = runCatching {
+            AgentAppContext.resolve()?.resources?.configuration?.locales
+                ?.takeIf { !it.isEmpty }
+                ?.get(0)
+                ?.language
+        }.getOrNull().orEmpty()
+        if (language.isEmpty()) return true
+        return language.startsWith("zh", ignoreCase = true)
+    }
+
     fun summarizeArguments(toolCall: AgentModelClient.ToolCall): String =
         when (toolCall.name) {
             BROWSER_TOOL_NAME -> summarizeBrowserArguments(toolCall.argumentsJson)
@@ -71,7 +87,11 @@ internal class AgentTraceFormatter(
             "inspect_virtual_backend" -> "检查虚拟屏状态"
             "read_compacted_history" -> "读取压缩历史"
             "tools_search" -> summarizeQueryArguments("搜索工具", toolCall.argumentsJson)
+            // 同一个入口有两种语义：只带 group 是加载整组，带 tool 是读取单个工具参数。
+            // 不拆开的话，卡片和导出里都会显示成「加载工具组」，看起来像反复加载。
+            "tools_use_group" -> summarizeToolGroupArguments(toolCall.argumentsJson)
             "read_image" -> localizedText(R.string.trace_action_read_image, "查看图片或视频")
+            "translate" -> localizedText(R.string.trace_action_translate, "翻译内容")
             "delegate_task" -> localizedText(R.string.trace_action_delegate, "委派子代理任务")
             "manage_agent_workspace" -> localizedText(R.string.trace_action_workspace, "管理任务工作区")
             "get_task_result" -> localizedText(R.string.trace_action_task_result, "查询子代理结果")
@@ -217,6 +237,16 @@ internal class AgentTraceFormatter(
         if (redacted.length <= maxChars) return redacted
         return redacted.take(maxChars) +
             localizedText(R.string.trace_detail_truncated, "\n… （已截断，共 %1\$d 字符）", redacted.length)
+    }
+
+    /** 组加载 vs 参数读取：`tool` 在场时补上工具名，避免两者都显示成「加载工具组」。 */
+    private fun summarizeToolGroupArguments(argumentsJson: String): String {
+        val tool = runCatching { JSONObject(argumentsJson).optString("tool").trim() }.getOrNull().orEmpty()
+        return if (tool.isNotEmpty()) {
+            "${localizedText(R.string.tool_read_tool_params, "读取工具参数")} · $tool"
+        } else {
+            localizedText(R.string.tool_load_tool_group, "加载工具组")
+        }
     }
 
     /** 外部 URI 摘要不记录 path、query、fragment 或用户信息。 */
@@ -527,10 +557,14 @@ internal class AgentTraceFormatter(
             "queued" -> localizedText(R.string.trace_subagent_queued, "子代理已提交 · 排队中")
             "running" -> localizedText(R.string.trace_subagent_running, "子代理执行中")
             "completed" ->
-                localizedText(R.string.trace_subagent_completed, "子代理已返回 · 等待主代理审核")
+                if (json.optString("role") in setOf("image_generation", "video_generation"))
+                    localizedText(R.string.trace_subagent_media_ready, "子代理已生成媒体 · 待主代理呈现")
+                else localizedText(R.string.trace_subagent_completed, "子代理已返回 · 等待主代理审核")
             "cancelled" -> localizedText(R.string.trace_subagent_cancelled, "子代理已取消")
             "timed_out" -> localizedText(R.string.trace_subagent_timed_out, "子代理超时 · 主代理接手")
-            "failed" -> localizedText(R.string.trace_subagent_failed, "子代理失败 · 主代理接手")
+            "failed" -> if (json.optString("error_code") == "IMAGE_GENERATION_INVALID_OPTIONS")
+                localizedText(R.string.trace_subagent_image_options_invalid, "生图参数无效 · 未发起请求")
+            else localizedText(R.string.trace_subagent_failed, "子代理失败 · 主代理接手")
             else -> localizedText(R.string.trace_subagent_unknown, "未取得子代理状态")
         }
     }
@@ -755,8 +789,10 @@ internal class AgentTraceFormatter(
         if (chars >= 10_000) {
             val wan = String.format(Locale.US, "%.1f", chars / 10_000f).trimEnd('0').trimEnd('.')
             val k = String.format(Locale.US, "%.0f", chars / 1000f)
-            // 中文按「万」计、英文按「k」计，两个数值随资源语言各取所需
-            localizedText(R.string.trace_chars_wan, "%1\$s 万字", wan, k)
+            // 中文按「万」计、英文按「k」计：三个 locale 的 trace_chars_wan 都只引用 %1$s，
+            // 按界面语言只传各自引用的那个数值，避免给任一语言多传未引用参数（lint StringFormatCount）。
+            val value = if (interfaceIsChinese()) wan else k
+            localizedText(R.string.trace_chars_wan, "%1\$s 万字", value)
         } else {
             localizedPlural(R.plurals.trace_chars, chars, "%d 字")
         }

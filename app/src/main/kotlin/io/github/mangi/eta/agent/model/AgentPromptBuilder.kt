@@ -33,6 +33,8 @@ internal object AgentPromptBuilder {
         openedToolGroups: Set<String> = emptySet(),
         /** 缓存优先档：延迟组工具经 tool_call 调用，组索引的说明随之改写。 */
         groupCallsViaToolCall: Boolean = false,
+        /** 本轮是否下发 `tools_search`；组索引的引导文案必须与真实目录一致。 */
+        toolSearchEnabled: Boolean = true,
         /** 结果解读规则是否常驻系统前缀；见 [buildSystemMessages]。 */
         delegationResultRuleInPrefix: Boolean = false,
         /**
@@ -81,6 +83,7 @@ internal object AgentPromptBuilder {
             interactiveModeEnabled = interactiveModeEnabled,
             openedToolGroups = openedToolGroups,
             groupCallsViaToolCall = groupCallsViaToolCall,
+            toolSearchEnabled = toolSearchEnabled,
             disabledCapabilities = disabledCapabilities,
             delegationResultRuleInPrefix = delegationResultRuleInPrefix,
             callableTools = callableTools,
@@ -278,6 +281,8 @@ internal object AgentPromptBuilder {
         openedToolGroups: Set<String> = emptySet(),
         /** 缓存优先档：延迟组工具经 tool_call 调用，组索引的说明随之改写。 */
         groupCallsViaToolCall: Boolean = false,
+        /** 本轮是否下发 `tools_search`；组索引的引导文案必须与真实目录一致。 */
+        toolSearchEnabled: Boolean = true,
         /** 决定「关闭说明」内容；默认从 config 与既有开关推导，与目录同源。 */
         disabledCapabilities: AgentToolGroups.ToolSwitchState? = null,
         /**
@@ -477,6 +482,8 @@ internal object AgentPromptBuilder {
                     "就主动调用当前已公开的只读工具获取证据，不要先凭常识猜测、给出模板答案、要求用户逐项指定数据源或重复询问授权；" +
                     "用户目标明确且已经具备可靠执行参数时，立即调用工具，不要先输出计划、解释或中间进度；" +
                     "缺少会影响执行结果的关键信息时，再简短询问，不猜测关键参数；" +
+                    "外部系统返回的周次、期次或编号不要自行按开学/起始日期心算；工具支持按日期查询时，" +
+                    "先用日期交叉核对，再写入日程或向用户汇报；" +
                     (if (named("ask_user")) {
                         "需要用户补充时只用 ask_user 提一个关键问题，并单独成批调用、不和其它工具混在同一批；"
                     } else "") +
@@ -670,6 +677,10 @@ internal object AgentPromptBuilder {
                         (if (alarmReads.isNotEmpty()) {
                             "${alarmReads.joinToString("、")}；"
                         } else "") +
+                        (if (named("delete_calendar_event")) {
+                            "一次删除多条日程前先向用户说明将删除的条数与范围并取得确认；" +
+                                "不要为了修正自己刚创建的日程而批量删除，先核对目标日期再决定是否重建；"
+                        } else "") +
                         "这些工具的返回值就是最终状态，不要重复调用确认；删除对不存在的 id 也返回成功，删除后即视为完成，不要再次 list 验证。",
                 )
             )
@@ -741,7 +752,12 @@ internal object AgentPromptBuilder {
         // 组索引必须保留——它是模型在闲聊误判后发现自己有终端、浏览器等能力的唯一线索。
         if (!trimChatSections || groupDiscoveryUnrestricted) {
             if (!pureChat) {
-                AgentToolGroups.indexMessage(availability, dynamicToolGroups, groupCallsViaToolCall)?.let { index ->
+                AgentToolGroups.indexMessage(
+                    availability,
+                    dynamicToolGroups,
+                    groupCallsViaToolCall,
+                    searchAvailable = toolSearchEnabled,
+                )?.let { index ->
                     messages.put(
                         systemMessage(
                             if (groupDiscoveryUnrestricted) {
@@ -865,6 +881,15 @@ internal object AgentPromptBuilder {
                 )
             }
             appendLine()
+            // 自进化闭环的读侧：运行时把最近的失败记录摘录进来（只在本 run 启用该技能且日志非空时非空）。
+            // 摘录只给现象，纠正规则仍要模型自己补；完整记录走 skills_read_resource。
+            val learnings = skillContext.selfImprovementLearnings.trim()
+            if (learnings.isNotEmpty()) {
+                appendLine("self-improving-agent 历史失败摘录（运行时自动记录，最近若干条）：")
+                appendLine(learnings)
+                appendLine("完整记录用 skills_read_resource(skillId=self-improving-agent, relativePath=data/ERRORS.md)。")
+                appendLine()
+            }
             val readClause = if (named("skills_read")) {
                 "只把上面的索引当作目录；需要某个 skill 的具体步骤、脚本或引用时，先调用 skills_read 读取对应 SKILL.md，" +
                     "正文引用其他文本资源时再调用 skills_read_resource。"
@@ -909,6 +934,8 @@ internal object AgentPromptBuilder {
         "已经派出的子代理适用以下结果规则。" +
             "主代理正常输出最终答复并结束本轮后，已经派出的子任务默认继续在后台执行；正常完成本轮不会因此暂停、停止或取消子任务。" +
             "此规则不改变显式暂停、停止、取消及失败的既有处理，也不会自动恢复此前已经暂停的任务。无需仅为保持子任务运行而等待所有结果或持续轮询。" +
+            "需要在本轮拿到子任务结果时，调用一次 get_task_result 等终态：显式传 wait_for=completion（媒体任务带正的 wait_ms 也按 completion 处理），媒体单次最长 180 秒；不要用 wait_ms=10000 连续短轮询，每次轮询都会重建请求并消耗额度。" +
+            "媒体子任务（image_generation/video_generation）完成时，delivery_markdown（或 result 里的 ![generated](路径)）就是交付物：必须原样放进最终答复正文，让用户直接看到图片/视频；不要改写成文件路径文字，也不要声称用户能在文件管理器里打开 App 私有缓存。" +
             "尚未完成的子任务应如实说明仍在后台执行，不得宣称已完成或已验收；凡依赖子任务结果的结论，仍必须取回结果并核对证据。" +
             "派发成功不等于完成，必须取回结果、核对证据后再下结论。" +
             "get_task_result 运行中默认只返回状态进度；正文按 text_field/text_offset/text_limit 分段取回，正文游标独立于 after_seq。完成报告查看 text_page.has_more，读取必要后续页；model_report_unverified 需显式选字段，仍不是验收证据。" +

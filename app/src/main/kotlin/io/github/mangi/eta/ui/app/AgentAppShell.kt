@@ -74,6 +74,8 @@ internal fun AgentAppShell(
      * 远程目标显示「新建会话」，而不是落进本机 pane 派生出的调度台分支。
      */
     isRemoteTarget: Boolean = false,
+    /** 主页落点模式是否为调度台模式：false = 普通模式，本机普通会话的右槽回到「新建对话」。 */
+    dispatchConsoleHome: Boolean = true,
     /** 非调度台会话时首页顶栏显示「回到调度台」按钮；调度台本身与远程目标不显示。 */
     showBackToConsole: Boolean = false,
     onBackToConsole: () -> Unit = {},
@@ -191,6 +193,7 @@ internal fun AgentAppShell(
                             isConversationPaneOpen = isConversationPaneOpen,
                             onNewConversation = onNewConversation,
                             isRemoteTarget = isRemoteTarget,
+                            dispatchConsoleHome = dispatchConsoleHome,
                             showBackToConsole = showBackToConsole,
                             onBackToConsole = onBackToConsole,
                             onRenameCurrentConversation = {
@@ -299,6 +302,8 @@ private fun AgentTopBar(
     /** 当前聊天目标是否为远程智能体会话：首页右槽走「新建会话」分支。 */
     isRemoteTarget: Boolean = false,
     onRenameCurrentConversation: () -> Unit = {},
+    /** 主页落点模式是否为调度台模式：false = 普通模式，本机普通会话的右槽回到「新建对话」。 */
+    dispatchConsoleHome: Boolean = true,
     /** 非调度台会话时首页顶栏显示「回到调度台」按钮（原「新建对话」位）。 */
     showBackToConsole: Boolean = false,
     onBackToConsole: () -> Unit = {},
@@ -357,6 +362,7 @@ private fun AgentTopBar(
             onRenameCurrentConversation = onRenameCurrentConversation,
             isRemoteTarget = isRemoteTarget,
             onNewConversation = onNewConversation,
+            dispatchConsoleHome = dispatchConsoleHome,
             showBackToConsole = showBackToConsole,
             onBackToConsole = onBackToConsole,
             onOpenTerminal = onOpenTerminal,
@@ -429,8 +435,9 @@ private fun titleForRoute(route: AppRoute?, currentConversationTitle: String? = 
     is AppRoute.SpeechSettings -> stringResource(R.string.speech_title)
     is AppRoute.AuxiliaryVision -> stringResource(R.string.auxiliary_vision_title)
     is AppRoute.SubAgents -> stringResource(R.string.settings_subagent_title)
-    is AppRoute.SubAgentPresetDetail -> stringResource(R.string.settings_subagent_title)
+    is AppRoute.SubAgentDetail -> stringResource(R.string.sas_detail_title)
     is AppRoute.TitleModel -> stringResource(R.string.title_model_title)
+    is AppRoute.TranslateModel -> stringResource(R.string.translate_model_title)
     is AppRoute.ErrorReconnectSettings -> stringResource(R.string.error_reconnect_title)
     is AppRoute.LiveActivitySettings -> stringResource(R.string.live_activity_settings_title)
     is AppRoute.TtsSettings -> stringResource(R.string.tts_title)
@@ -455,6 +462,7 @@ private fun titleForRoute(route: AppRoute?, currentConversationTitle: String? = 
     is AppRoute.ToolRecipeEdit -> stringResource(R.string.recipe_edit_title, route.recipeName)
     is AppRoute.McpServerDetail -> stringResource(R.string.route_mcp_server_detail)
     is AppRoute.McpServerAdd -> stringResource(R.string.mcp_add_server)
+    is AppRoute.McpServerEdit -> stringResource(R.string.mcp_edit_server)
     is AppRoute.ModelProviderDetail -> stringResource(R.string.route_provider_details)
     is AppRoute.ModelProviderAuthMethod -> stringResource(R.string.provider_auth_method_title)
     is AppRoute.ModelProviderNew -> stringResource(R.string.route_new_provider)
@@ -474,12 +482,16 @@ private fun titleForRoute(route: AppRoute?, currentConversationTitle: String? = 
     is AppRoute.MediaSearch -> stringResource(R.string.media_search_title)
     is AppRoute.MediaIndexSettings -> stringResource(R.string.media_settings_title)
     is AppRoute.MobileActionsSettings -> stringResource(R.string.mobile_actions_settings_title)
+    is AppRoute.TraditionalOcrSettings -> stringResource(R.string.traditional_ocr_title)
     is AppRoute.MobileActions -> stringResource(R.string.mobile_actions_screen_title)
     is AppRoute.RemoteAgents -> stringResource(R.string.route_remote_agents)
     is AppRoute.RemoteAgentEditor ->
         if (route.serverId == null) stringResource(R.string.remote_agents_new_title)
         else stringResource(R.string.remote_agents_edit_title)
     is AppRoute.PickupCodes -> stringResource(R.string.settings_pickup_codes_title)
+    is AppRoute.PickupRules -> stringResource(R.string.settings_pickup_rules_title)
+    is AppRoute.PickupRuleBrand -> stringResource(R.string.pickup_rules_brand_title)
+    is AppRoute.PickupRuleWords -> stringResource(R.string.pickup_rules_words_title)
     null -> stringResource(R.string.app_name)
 }
 

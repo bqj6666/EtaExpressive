@@ -16,7 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.VolunteerActivism
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -175,8 +175,9 @@ internal fun AboutScreen(onBack: () -> Unit, onOpenCredits: () -> Unit, onOpenLi
                     EtaClickableRow(
                         title = stringResource(R.string.credits_section_title),
                         leading = {
+                            // 致谢是「感谢他人贡献」：VolunteerActivism 比 Description（文档）贴。
                             PreferenceIcon(
-                                icon = Icons.Rounded.Description,
+                                icon = Icons.Rounded.VolunteerActivism,
                             )
                         },
                         onClick = onOpenCredits,
@@ -186,7 +187,6 @@ internal fun AboutScreen(onBack: () -> Unit, onOpenCredits: () -> Unit, onOpenLi
                 item {
                     EtaClickableRow(
                         title = stringResource(R.string.licenses_title),
-                        summary = stringResource(R.string.licenses_row_summary),
                         leading = {
                             PreferenceIcon(
                                 icon = Icons.Rounded.Article,
@@ -272,6 +272,16 @@ internal fun AboutCreditsScreen(onBack: () -> Unit) {
             url = "https://github.com/Number444/Eta",
         ),
         CreditEntry(
+            name = "baiyigrey/SubwayIsland",
+            summary = stringResource(R.string.credits_entry_subwayisland),
+            url = "https://github.com/baiyigrey/SubwayIsland",
+        ),
+        CreditEntry(
+            name = "Ralsei1337/dsha-island",
+            summary = stringResource(R.string.credits_entry_dsha_island),
+            url = "https://github.com/Ralsei1337/dsha-island",
+        ),
+        CreditEntry(
             name = "liyunkkk/Eta",
             summary = stringResource(R.string.credits_entry_liyunkkk),
             url = "https://github.com/liyunkkk/Eta",
@@ -355,6 +365,16 @@ internal fun AboutCreditsScreen(onBack: () -> Unit) {
             name = "mikepenz/multiplatform-markdown-renderer",
             summary = stringResource(R.string.credits_entry_markdown),
             url = "https://github.com/mikepenz/multiplatform-markdown-renderer",
+        ),
+        CreditEntry(
+            name = "erweixin/RaTeX",
+            summary = stringResource(R.string.credits_entry_ratex),
+            url = "https://github.com/erweixin/RaTeX",
+        ),
+        CreditEntry(
+            name = "KaTeX fonts",
+            summary = stringResource(R.string.credits_entry_katex_fonts),
+            url = "https://github.com/KaTeX/KaTeX",
         ),
         CreditEntry(
             name = "niki914/zafiro",

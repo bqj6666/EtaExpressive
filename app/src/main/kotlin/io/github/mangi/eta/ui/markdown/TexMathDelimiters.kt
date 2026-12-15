@@ -1,5 +1,9 @@
 package io.github.mangi.eta.ui.markdown
 
+import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.parser.MarkdownParser
+
 /**
  * 模型常用 LaTeX 的 `\(...\)` 与 `\[...\]` 写公式，GFM 不认识它们，反斜杠会被当作转义吃掉，
  * 公式里的 `_`、`\{` 也会被改写。解析前把成对的定界符等长替换为 GFM 已支持的 `$$`：
@@ -11,11 +15,35 @@ package io.github.mangi.eta.ui.markdown
 internal object TexMathDelimiters {
     fun normalize(source: String): String {
         if ("\\(" !in source && "\\[" !in source) return source
+        // 代码边界交给同一套 CommonMark/GFM AST 判定，覆盖列表、引用与缩进代码，避免手写容器规则漏判。
+        val literalRanges = literalRanges(source)
+        val codeRanges = literalRanges.blocks
         val output = StringBuilder(source)
-        var fence: String? = null
         var lineStart = 0
         var index = 0
+        var codeRangeIndex = 0
         while (index < source.length) {
+            while (codeRangeIndex < codeRanges.size && codeRanges[codeRangeIndex].last < index) {
+                codeRangeIndex += 1
+            }
+            codeRanges.getOrNull(codeRangeIndex)?.let { range ->
+                if (index in range) {
+                    index = range.last + 1
+                    lineStart = if (index == 0 || source.getOrNull(index - 1) == '\n') {
+                        index
+                    } else {
+                        source.indexOf('\n', index).let { next -> if (next < 0) source.length else next + 1 }
+                    }
+                    return@let
+                }
+            }
+            if (index < lineStart) {
+                index += 1
+                continue
+            }
+            // 代码围栏到 EOF 时 range.last + 1 可等于 source.length；循环头的 < 判定在本次
+            // 迭代已走过，这里必须重新判界，否则下一行 source[index] 越界（流式收尾常见）。
+            if (index >= source.length) break
             val char = source[index]
             // 先消费换行，保证围栏分支跳到行尾时游标一定前进。
             if (char == '\n') {
@@ -24,30 +52,13 @@ internal object TexMathDelimiters {
                 continue
             }
 
-            if (index == lineStart) {
-                val lineEnd = source.indexOf('\n', index).let { if (it < 0) source.length else it }
-                val marker = fenceMarker(source.substring(index, lineEnd))
-                val open = fence
-                if (open == null && marker != null) {
-                    fence = marker
-                } else if (open != null && marker != null && marker.first() == open.first() &&
-                    marker.length >= open.length && source.substring(index, lineEnd).trim() == marker) {
-                    fence = null
-                    index = lineEnd
-                    continue
-                }
-                if (fence != null) {
-                    index = lineEnd
-                    continue
-                }
-            }
             when {
                 char == '`' -> {
                     val run = source.runLength(index, '`')
                     index = codeSpanEnd(source, index + run, run) ?: (index + run)
                 }
                 char == '\\' && source.getOrNull(index + 1) == '(' -> {
-                    val close = findClose(source, index + 2, ')')
+                    val close = findClose(source, index + 2, ')', codeRanges, literalRanges.inline)
                     if (close == null) {
                         index += 2
                     } else {
@@ -56,7 +67,9 @@ internal object TexMathDelimiters {
                     }
                 }
                 char == '\\' && source.getOrNull(index + 1) == '[' && source.isLineStart(lineStart, index) -> {
-                    val close = findClose(source, index + 2, ']')?.takeIf { source.isLineEnd(it + 2) }
+                    val close = findClose(
+                        source, index + 2, ']', codeRanges, literalRanges.inline, allowBlankLines = true,
+                    )?.takeIf { source.isLineEnd(it + 2) }
                     if (close == null) {
                         index += 2
                     } else {
@@ -72,12 +85,23 @@ internal object TexMathDelimiters {
         return output.toString()
     }
 
-    /** 在下一个空行之前寻找未转义的 `\` + [closer]，内容不能为空白。 */
-    private fun findClose(source: String, from: Int, closer: Char): Int? {
+    /** 行内公式不跨空行；块公式可含空行，但不吞入后续代码围栏。 */
+    private fun findClose(
+        source: String,
+        from: Int,
+        closer: Char,
+        codeRanges: List<IntRange>,
+        inlineCodeRanges: List<IntRange>,
+        allowBlankLines: Boolean = false,
+    ): Int? {
         var index = from
         while (index < source.length - 1) {
+            if (codeRanges.hasOffset(index) || inlineCodeRanges.hasOffset(index)) return null
             when {
-                source[index] == '\n' && source.isBlankLineAfter(index) -> return null
+                source[index] == '\n' -> {
+                    if (!allowBlankLines && source.isBlankLineAfter(index)) return null
+                    index += 1
+                }
                 source[index] == '\\' && source[index + 1] == closer ->
                     return index.takeIf { source.substring(from, index).isNotBlank() }
                 source[index] == '\\' -> index += 2
@@ -109,12 +133,71 @@ internal object TexMathDelimiters {
         replace(close, close + 2, "$$")
     }
 
-    private fun fenceMarker(line: String): String? {
-        val trimmed = line.trimStart(' ')
-        if (line.length - trimmed.length > 3) return null
-        val char = trimmed.firstOrNull()?.takeIf { it == '`' || it == '~' } ?: return null
-        val run = trimmed.runLength(0, char)
-        return if (run >= 3) char.toString().repeat(run) else null
+    private data class LiteralRanges(val blocks: List<IntRange>, val inline: List<IntRange>)
+
+    private fun literalRanges(source: String): LiteralRanges {
+        // 当前版本 intellij-markdown 在 CRLF 文档里不识别代码围栏的闭合：实测 `CODE_FENCE`
+        // 会一路吃到 EOF，把围栏之后的正文也当成代码（进而漏掉其后的公式归一化，甚至让游标
+        // 冲到源码末尾越界）。解析前把 `\r\n` 收敛成 `\n`，再用 origOf 把 AST 偏移映射回原文，
+        // 这样 [normalize] 仍在原文上等长替换，块缓存依赖的偏移不受影响。
+        val lf = StringBuilder(source.length)
+        val origOf = IntArray(source.length + 1)
+        var offset = 0
+        var lfIndex = 0
+        origOf[0] = 0
+        while (offset < source.length) {
+            if (source[offset] == '\r' && offset + 1 < source.length && source[offset + 1] == '\n') {
+                lf.append('\n')
+                offset += 2
+            } else {
+                lf.append(source[offset])
+                offset += 1
+            }
+            lfIndex += 1
+            origOf[lfIndex] = offset
+        }
+        val text = lf.toString()
+        val root = MarkdownParser(ChatGfmFlavourDescriptor(text)).buildMarkdownTreeFromString(text)
+        val blocks = ArrayList<IntRange>()
+        val inline = ArrayList<IntRange>()
+        fun visit(node: ASTNode) {
+            when (node.type) {
+                MarkdownElementTypes.CODE_FENCE, MarkdownElementTypes.CODE_BLOCK -> {
+                    blocks += node.mappedRange(text.length, origOf)
+                    return
+                }
+                MarkdownElementTypes.CODE_SPAN -> {
+                    inline += node.mappedRange(text.length, origOf)
+                    return
+                }
+                else -> node.children.forEach(::visit)
+            }
+        }
+        root.children.forEach(::visit)
+        return LiteralRanges(blocks.sortedBy { it.first }, inline.sortedBy { it.first })
+    }
+
+    /** 把在 LF 归一化文本上解析出的节点偏移映射回原文偏移（见 [literalRanges]）。 */
+    private fun ASTNode.mappedRange(textLength: Int, origOf: IntArray): IntRange {
+        // 流式 EOF 的未闭合围栏与解析器异常都可能返回越界 endOffset；两侧都必须收进文本范围。
+        val start = startOffset.coerceIn(0, textLength)
+        val end = endOffset.coerceIn(start, textLength)
+        return origOf[start] until origOf[end]
+    }
+
+    private fun List<IntRange>.hasOffset(offset: Int): Boolean {
+        var low = 0
+        var high = lastIndex
+        while (low <= high) {
+            val middle = (low + high) ushr 1
+            val range = this[middle]
+            when {
+                offset < range.first -> high = middle - 1
+                offset > range.last -> low = middle + 1
+                else -> return true
+            }
+        }
+        return false
     }
 
     private fun String.runLength(start: Int, char: Char): Int {

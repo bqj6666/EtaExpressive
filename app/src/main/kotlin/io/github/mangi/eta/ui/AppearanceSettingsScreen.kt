@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Circle
 import androidx.compose.material.icons.rounded.Launch
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Swipe
 import androidx.compose.material.icons.rounded.UnfoldLess
 import androidx.compose.material.icons.rounded.Style
@@ -131,6 +132,7 @@ import io.github.mangi.eta.ui.adaptive.EtaText
 import io.github.mangi.eta.ui.adaptive.EtaTextButton
 import io.github.mangi.eta.ui.adaptive.EtaTextField
 import io.github.mangi.eta.ui.adaptive.EtaTonalCard
+import io.github.mangi.eta.ui.components.LanguagePreference
 import io.github.mangi.eta.ui.components.PreferenceIcon
 import io.github.mangi.eta.ui.components.lazyRowEdgeFade
 import io.github.mangi.eta.ui.adaptive.EtaDimens
@@ -197,6 +199,14 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
             AnswerFoldLevel.NONE -> stringResource(R.string.appearance_fold_level_off)
         }
     }
+    // 每档一句说明：下拉行只显示当前档位的那句，菜单里各档也各带自己的那句。
+    val foldLevelSummaries = AnswerFoldLevel.entries.map { level ->
+        when (level) {
+            AnswerFoldLevel.AGGRESSIVE -> stringResource(R.string.appearance_fold_level_aggressive_summary)
+            AnswerFoldLevel.NORMAL -> stringResource(R.string.appearance_fold_level_normal_summary)
+            AnswerFoldLevel.NONE -> stringResource(R.string.appearance_fold_level_off_summary)
+        }
+    }
 
     EtaScaffoldPage(
         title = stringResource(R.string.appearance_title),
@@ -209,6 +219,7 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
             paletteStyles = paletteStyles,
             paletteLabels = paletteLabels,
             foldLevelLabels = foldLevelLabels,
+            foldLevelSummaries = foldLevelSummaries,
             scaleDraft = scaleDraft,
             onScaleDraftChange = { scaleDraft = it },
             onCommitScale = { commitScale(it) },
@@ -226,6 +237,7 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
             onSetPaletteStyle = { style -> update { current -> current.copy(paletteStyle = style) } },
             onSetPureBlack = { enabled -> update { current -> current.copy(pureBlackEnabled = enabled) } },
             onSetTimestamps = { enabled -> update { current -> current.copy(messageTimestampsEnabled = enabled) } },
+            onSetDurations = { enabled -> update { current -> current.copy(messageDurationEnabled = enabled) } },
             onSetAnswerFoldLevel = { level ->
                 update { current -> current.copy(answerFoldLevel = level) }
             },
@@ -275,7 +287,7 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
 /**
  * Material 3 外观页内容（KernelSU ColorPalette 式）：
  * 主题预览卡 → 色板按钮行 → 主题模式 4 连按钮组 → 配色风格 → 预测性返回 →
- * 图标外观 → 界面行为 → 加载动效 → 界面缩放卡（KernelSU 有对应功能的条目
+ * 图标外观 → 界面行为 → 加载动效 → 语言 → 界面缩放卡（KernelSU 有对应功能的条目
  * 按对方顺序排在前，Eta 独有条目居后，滑杆卡收尾与对方节奏一致）。
  *
  * 以 [androidx.compose.foundation.lazy.LazyListScope] 扩展声明（非 @Composable），
@@ -286,6 +298,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearanceMaterial3Co
     paletteStyles: List<AppearancePaletteStyle>,
     paletteLabels: List<String>,
     foldLevelLabels: List<String>,
+    foldLevelSummaries: List<String>,
     scaleDraft: Float,
     onScaleDraftChange: (Float) -> Unit,
     onCommitScale: (Float) -> Unit,
@@ -300,6 +313,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearanceMaterial3Co
     onSetPaletteStyle: (AppearancePaletteStyle) -> Unit,
     onSetPureBlack: (Boolean) -> Unit,
     onSetTimestamps: (Boolean) -> Unit,
+    onSetDurations: (Boolean) -> Unit,
     onSetAnswerFoldLevel: (AnswerFoldLevel) -> Unit,
     onSetMorphLoading: (Boolean) -> Unit,
     onSetMorphBeforeResponse: (Boolean) -> Unit,
@@ -540,13 +554,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearanceMaterial3Co
                 )
             }
             item {
+                // 同组三行都带类别图标（§2.15 全有或全无）；标题已自解释，按 §2.16 不写副标题。
+                EtaSwitchRow(
+                    leading = {
+                        PreferenceIcon(icon = Icons.Rounded.Timer)
+                    },
+                    title = stringResource(R.string.appearance_message_duration),
+                    checked = appearance.messageDurationEnabled,
+                    onCheckedChange = onSetDurations,
+                )
+            }
+            item {
                 // 三档分级：激进只留用户消息与最终回复；普通只收推理/工具；不折叠始终摊开。
+                // 各档说明只放进菜单第二行，行内不复述（标题 + 行尾当前值已说清）。
                 EtaSegmentedDropdownRow(
                     // 1.7.8 里 UnfoldLess 未迁移进 AutoMirrored，只能用常规 rounded 集。
                     icon = Icons.Rounded.UnfoldLess,
                     title = stringResource(R.string.appearance_fold_work_process),
-                    summary = stringResource(R.string.appearance_fold_work_process_summary),
                     items = foldLevelLabels,
+                    itemSummaries = foldLevelSummaries,
                     selectedIndex = appearance.answerFoldLevel.ordinal,
                     onItemSelected = { index ->
                         AnswerFoldLevel.entries.getOrNull(index)?.let(onSetAnswerFoldLevel)
@@ -627,7 +653,22 @@ private fun androidx.compose.foundation.lazy.LazyListScope.appearanceMaterial3Co
         }
     }
 
-    // ⑨ 界面缩放滑杆卡（KernelSU TonalCard + Slider 布局）
+    // ⑨ 语言组（应用级语言跟随系统或指定语言；原在设置主页「通用」组，现收进外观页）
+    item(key = "m3_language") {
+        EtaSegmentedColumn(
+            modifier = Modifier.padding(
+                start = EtaGroupHorizontalPadding,
+                end = EtaGroupHorizontalPadding,
+                bottom = EtaSegmentedGroupSpacing,
+            ),
+        ) {
+            item {
+                LanguagePreference()
+            }
+        }
+    }
+
+    // ⑩ 界面缩放滑杆卡（KernelSU TonalCard + Slider 布局）
     item(key = "m3_interface_scale") {
         EtaTonalCard(
             modifier = Modifier.padding(

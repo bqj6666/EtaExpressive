@@ -68,6 +68,7 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WebAsset
@@ -131,6 +132,7 @@ internal object ToolPresentation {
         "open_uri" -> R.string.tool_open_uri
         "browser_use" -> R.string.tool_browser_use
         "web_search" -> R.string.tool_web_search
+        "translate" -> R.string.tool_translate
         "fetch_url" -> R.string.tool_fetch_url
         "delegate_task" -> R.string.tool_delegate_task
         "get_task_result" -> R.string.tool_get_task_result
@@ -231,6 +233,7 @@ internal object ToolPresentation {
         "eta_author_tool" -> R.string.tool_eta_author_tool
         "eta_list_recipes" -> R.string.tool_eta_list_recipes
         "semantic_search_media" -> R.string.tool_semantic_search_media
+        "pickup_rule" -> R.string.tool_pickup_rule
         "device_actions" -> R.string.tool_device_actions
         // OpenAI Responses 托管工具：provider 只透传协议类型，展示名在此统一本地化。
         "web_search_call" -> R.string.hosted_tool_web_search
@@ -343,6 +346,8 @@ internal object ToolPresentation {
         "wifi_credentials" -> Icons.Rounded.Wifi
         "media_control" -> Icons.Rounded.PlayArrow
         "text_to_speech" -> Icons.Rounded.RecordVoiceOver
+        // 翻译：与「设置 → 翻译模型」同一个官方 Translate 图标，用户一眼对上配置入口。
+        "translate" -> Icons.Rounded.Translate
         "set_volume" -> Icons.AutoMirrored.Rounded.VolumeUp
         "device_actions" -> Icons.Rounded.Bolt
         "top_memory_apps" -> Icons.Rounded.Layers
@@ -365,6 +370,7 @@ internal object ToolPresentation {
         "search_media", "search_qq_chat_images", "search_wechat_chat_images" -> Icons.Rounded.Image
         "semantic_search_media" -> Icons.Rounded.Image
         "pickup_code" -> Icons.AutoMirrored.Rounded.ReceiptLong
+        "pickup_rule" -> Icons.Rounded.AutoFixHigh
         "search_audio" -> Icons.Rounded.MusicNote
         "search_recordings", "search_coloros_recordings", "search_recording_summaries" -> Icons.Rounded.Mic
         "search_files" -> Icons.Rounded.FolderOpen

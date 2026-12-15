@@ -7,7 +7,6 @@ import io.github.mangi.eta.agent.delegation.SubAgentConfigKey
 import io.github.mangi.eta.agent.delegation.SubAgentModelDefaults
 import io.github.mangi.eta.agent.delegation.SubAgentParallelModel
 import io.github.mangi.eta.agent.delegation.SubAgentPreferences
-import io.github.mangi.eta.agent.delegation.SubAgentPresetCatalog
 import io.github.mangi.eta.agent.delegation.SubAgentProfile
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.agent.terminal.TerminalPrivateStorage
@@ -16,14 +15,20 @@ import io.github.mangi.eta.data.db.ConversationContextCheckpointEntity
 import io.github.mangi.eta.data.db.ConversationEntity
 import io.github.mangi.eta.data.db.ConversationMessageEntity
 import io.github.mangi.eta.data.db.ConversationStateEntity
+import io.github.mangi.eta.data.db.CHUNKED_TOOLS_JSON
 import io.github.mangi.eta.data.db.EtaDatabase
+import io.github.mangi.eta.data.db.ProviderSecretCipher
 import io.github.mangi.eta.data.db.toEntity
+import io.github.mangi.eta.data.model.McpDiscoveryTruncation
+import io.github.mangi.eta.data.model.McpServerSetting
+import io.github.mangi.eta.data.model.McpToolDefinition
 import io.github.mangi.eta.data.model.ModelSource
 import io.github.mangi.eta.data.model.withApiKey
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
@@ -32,6 +37,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -58,6 +64,8 @@ class EtaBackupRepositoryTest {
 
     @Before
     fun setUp() {
+        // Robolectric 没有 AndroidKeyStore：显式允许测试环境明文回退（生产恒拒绝）。
+        ProviderSecretCipher.allowPlaintextFallbackForTests = true
         EtaDatabase.closeForTests()
         context.deleteDatabase("eta.db")
         java.io.File(context.filesDir, "backup-restore").deleteRecursively()
@@ -71,6 +79,11 @@ class EtaBackupRepositoryTest {
         AgentMemoryRepository.init(context)
         AssistantRepository.init(context)
         McpServerRepository.init(context)
+    }
+
+    @After
+    fun tearDownCipherSeam() {
+        ProviderSecretCipher.allowPlaintextFallbackForTests = false
     }
 
     @Test
@@ -339,6 +352,68 @@ class EtaBackupRepositoryTest {
         assertEquals("sk-mcp-secret", McpServerRepository.bearerToken(server.id))
     }
 
+    @Test
+    fun chunkedMcpCatalogExportsPlaintextAndRestoresFromCurrentAndLegacyBackups() = runBlocking {
+        val description = buildString { repeat(50_000) { append("中😀") } }
+        val original = McpServerRepository.add(
+            McpServerSetting(
+                id = "mcp-large-backup",
+                name = "大目录",
+                url = "https://mcp.example.com",
+                tools = listOf(
+                    McpToolDefinition(
+                        name = "search",
+                        description = description,
+                        inputSchemaJson = """{"type":"object","description":"$description"}""",
+                        alwaysLoad = true,
+                        searchHint = "大目录检索",
+                    ),
+                ),
+                enabledToolNames = setOf("search"),
+                alwaysLoad = true,
+                lastRefreshedAt = 7,
+                lastProtocolVersion = io.github.mangi.eta.data.model.McpProtocolMode.LATEST,
+                toolsExpireAt = 99,
+                toolsTruncationReason = McpDiscoveryTruncation.SIZE_LIMIT,
+            ),
+            bearerToken = "",
+        )
+        val plaintext = original.toEntity().toolsJson
+        assertTrue(plaintext.length > io.github.mangi.eta.data.db.MCP_INLINE_TOOLS_LIMIT_CHARS)
+        val stored = requireNotNull(
+            EtaDatabase.get(context).mcpServerDao().serverWithChunksById(original.id),
+        )
+        assertEquals(CHUNKED_TOOLS_JSON, stored.server.toolsJson)
+        assertTrue(stored.toolChunks.size > 1)
+
+        val output = ByteArrayOutputStream()
+        EtaBackupRepository.export(context, output)
+        val manifest = backupManifest(output)
+        assertEquals(plaintext, manifest.mcpServers.single().toolsJson)
+        assertFalse(manifest.mcpServers.single().toolsJson.contains(CHUNKED_TOOLS_JSON))
+
+        McpServerRepository.delete(original.id)
+        EtaBackupRepository.import(context, ByteArrayInputStream(output.toByteArray()))
+        assertEquals(original, McpServerRepository.serverById(original.id))
+        assertTrue(EtaDatabase.get(context).mcpServerDao().toolChunks(original.id).size > 1)
+
+        McpServerRepository.delete(original.id)
+        val legacy = manifest.copy(schemaVersion = 8, mcpServers = manifest.mcpServers)
+        val legacyOutput = ByteArrayOutputStream()
+        val json = kotlinx.serialization.json.Json {
+            ignoreUnknownKeys = true
+            explicitNulls = true
+        }
+        ZipOutputStream(legacyOutput).use { zip ->
+            zip.putNextEntry(ZipEntry(EtaBackupDocument.MANIFEST_NAME))
+            zip.write(json.encodeToString(EtaBackupDocument.serializer(), legacy).toByteArray())
+            zip.closeEntry()
+        }
+        EtaBackupRepository.import(context, ByteArrayInputStream(legacyOutput.toByteArray()))
+        assertEquals(original, McpServerRepository.serverById(original.id))
+        assertEquals(plaintext, EtaDatabase.get(context).mcpServerDao().serverById(original.id)!!.toolsJson)
+    }
+
     /**
      * 网页工具凭据（Keystore 加密）与 provider apiKey / MCP token 同密级：脱敏备份不带、
      * 导入保留本机；带密钥的备份整段迁移。Robolectric 没有 AndroidKeyStore 时凭据读写
@@ -409,66 +484,45 @@ class EtaBackupRepositoryTest {
     }
 
     @Test
-    fun fullBackupRestoresPresetDirectoryPayloadAndRefreshesObservedRevisions() = runBlocking {
+    fun fullBackupRestoresGlobalCatalogAndRefreshesObservedRevisions() = runBlocking {
         io.github.mangi.eta.config.Prefs.initLocal(context)
         val prefs = requireNotNull(io.github.mangi.eta.config.Prefs.localAgentPreferences())
         check(prefs.edit().clear().commit())
         val store = io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences(prefs)
         check(store.resetLegacyConfigurationOnce())
-        val preset = store.addPreset("备份预设")
-        val presetOwner = io.github.mangi.eta.agent.delegation.SubAgentConfigKey.Preset(preset.id)
+        val catalogProfile = io.github.mangi.eta.agent.delegation.SubAgentProfile(
+            id = "remembered-model", name = "模型记忆", providerId = "provider", modelId = "selection",
+            reasoningByModel = mapOf("provider\u0000selection" to io.github.mangi.eta.data.model.ReasoningEffort.HIGH),
+        )
+        store.update(SubAgentConfigKey.Global) { it.copy(profiles = listOf(catalogProfile)) }
         val owner = io.github.mangi.eta.agent.delegation.SubAgentConfigKey.Conversation("backup-owner")
-        store.update(presetOwner) { it.copy(enabled = false, profiles = listOf(
-            io.github.mangi.eta.agent.delegation.SubAgentProfile(
-                id = "remembered-model", name = "模型记忆", providerId = "provider", modelId = "selection",
-                reasoningByModel = mapOf("provider\u0000selection" to io.github.mangi.eta.data.model.ReasoningEffort.HIGH),
-            ),
-        )) }
-        store.applyPreset(owner, preset.id)
+        store.update(owner) { it.copy(enabled = false, hiddenProfileIds = setOf("remembered-model")) }
         val original = store.snapshot(owner)
-        val directory = store.presets()
+        val directory = store.snapshot(SubAgentConfigKey.Global)
         val output = ByteArrayOutputStream()
         EtaBackupRepository.export(context, output)
-        store.removePreset(preset.id)
-        store.update(owner) { it.copy(profiles = emptyList(), enabled = true) }
+        store.update(SubAgentConfigKey.Global) { it.copy(profiles = emptyList()) }
+        store.update(owner) { it.copy(profiles = emptyList(), hiddenProfileIds = emptySet(), enabled = true) }
         val ownerRevision = store.revision(owner).value
-        val presetRevision = store.revision(presetOwner).value
+        val catalogRevision = store.revision(SubAgentConfigKey.Global).value
         EtaBackupRepository.import(context, ByteArrayInputStream(output.toByteArray()))
         assertEquals(original, store.snapshot(owner))
-        assertEquals(directory, store.presets())
+        assertEquals(directory, store.snapshot(SubAgentConfigKey.Global))
         assertTrue(store.revision(owner).value > ownerRevision)
-        assertTrue(store.revision(presetOwner).value > presetRevision)
+        assertTrue(store.revision(SubAgentConfigKey.Global).value > catalogRevision)
         store.validateRestoredPreferences()
-    }
-
-    @Test
-    fun catalogOnlyCorruptBackupIsRejectedBeforeClearingCurrentPreferences() = runBlocking {
-        io.github.mangi.eta.config.Prefs.initLocal(context)
-        val prefs = requireNotNull(io.github.mangi.eta.config.Prefs.localAgentPreferences())
-        check(prefs.edit().clear().putString("unrelated-current", "keep").commit())
-        val store = io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences(prefs)
-        val preset = store.addPreset("保留")
-        val before = prefs.all.toMap()
-        val revision = store.revision.value
-        val raw = org.json.JSONObject().put("format", EtaBackupDocument.FORMAT).put("schemaVersion", 4)
-            .put("exportedAt", 0).put("agentPreferences", org.json.JSONObject()
-                .put(io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences.RESET_MARKER_KEY, "s:1")
-                .put(io.github.mangi.eta.agent.delegation.SubAgentPresetCatalog.KEY, "s:{invalid")).toString()
-        assertTrue(runCatching { EtaBackupRepository.import(context, ByteArrayInputStream(raw.toByteArray())) }.isFailure)
-        assertEquals(before, prefs.all)
-        assertEquals(revision, store.revision.value)
-        assertTrue(store.presetExists(preset.id))
     }
 
     @Test
     fun oldFullBackupRestoresChatWhileKeepingCurrentGenerationAndMarker() = runBlocking {
         val prefs = requireNotNull(io.github.mangi.eta.config.Prefs.localAgentPreferences())
         val store = io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences(prefs)
-        val preset = store.addPreset("升级后预设")
+        val catalogProfile = SubAgentProfile(id = "catalog-current", name = "目录代理")
+        store.update(SubAgentConfigKey.Global) { it.copy(profiles = listOf(catalogProfile)) }
         val owner = io.github.mangi.eta.agent.delegation.SubAgentConfigKey.Conversation("new-owner")
-        store.applyPreset(owner, preset.id)
+        store.update(owner) { it.copy(enabled = false, hiddenProfileIds = setOf("catalog-current")) }
         val config = store.snapshot(owner)
-        val directory = store.presets()
+        val directory = store.snapshot(SubAgentConfigKey.Global)
         val draft = store.createDraft(owner)
         store.bindDraft(draft, SubAgentConfigKey.Conversation("bound-current"))
         val profile = SubAgentProfile(id = "confirmed-current", name = "当前模型默认值",
@@ -495,7 +549,7 @@ class EtaBackupRepositoryTest {
             agentPreferences = mapOf(
                 "unrelated-setting" to "s:restored",
                 io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences.SEED_KEY to "s:{obsolete",
-                io.github.mangi.eta.agent.delegation.SubAgentPresetCatalog.KEY to "s:{obsolete",
+                "agent_conversation_child_preset_catalog_v1" to "s:{obsolete",
                 io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences.UI_DRAFT_KEY to "s:obsolete-draft",
                 "agent_child_profiles_v1" to "s:{obsolete",
                 "agent_child_0_image_resolution" to "s:obsolete",
@@ -528,7 +582,7 @@ class EtaBackupRepositoryTest {
         assertFalse(prefs.contains("agent_child_0_enabled"))
         assertEquals("restored", prefs.getString("unrelated-setting", null))
         assertEquals(config, store.snapshot(owner))
-        assertEquals(directory, store.presets())
+        assertEquals(directory, store.snapshot(SubAgentConfigKey.Global))
         assertEquals(pointer, prefs.getString(io.github.mangi.eta.agent.delegation.ConversationSubAgentPreferences.UI_DRAFT_KEY, null))
         assertTrue(store.isConfigurationResetComplete())
         assertTrue(store.revision(owner).value > revision)
@@ -541,10 +595,11 @@ class EtaBackupRepositoryTest {
     fun markedBackupWithoutPointerBlocksRemoteProfilesAndDraftWithoutOverlayingLiveConfig() = runBlocking {
         val prefs = requireNotNull(Prefs.localAgentPreferences())
         val store = ConversationSubAgentPreferences(prefs)
-        val livePreset = store.addPreset("不应覆叠的本地预设")
+        val liveCatalog = SubAgentProfile(id = "live-catalog", name = "不应覆叠的本地目录代理")
+        store.update(SubAgentConfigKey.Global) { it.copy(profiles = listOf(liveCatalog)) }
         val liveDraft = store.createDraft()
         val live = SubAgentConfigKey.Conversation("live-before-restore")
-        store.applyPreset(live, livePreset.id)
+        store.update(live) { it.copy(enabled = false, hiddenProfileIds = setOf("live-catalog")) }
         prefs.edit().putString(ConversationSubAgentPreferences.UI_DRAFT_KEY, liveDraft.value).commit()
         withRemotePreferences { remote ->
             val obsoleteProfiles = org.json.JSONObject().put("version", 1).put("agents", org.json.JSONArray()
@@ -569,12 +624,12 @@ class EtaBackupRepositoryTest {
             assertTrue(store.isConfigurationResetComplete())
             assertFalse(prefs.contains(SubAgentModelDefaults.KEY))
             assertFalse(prefs.contains(ConversationSubAgentPreferences.SEED_KEY))
-            assertFalse(prefs.contains(SubAgentPresetCatalog.KEY))
+            assertFalse(prefs.contains("agent_conversation_child_preset_catalog_v1"))
             assertFalse(prefs.contains("agent_child_0_enabled"))
             assertFalse(BackupSubAgentConfig.hasOwner(prefs, live.value))
             assertNull(store.existingDraftOrNull(liveDraft))
-            assertTrue(store.presets().isEmpty())
-            assertFalse(store.snapshot(live).enabled)
+            assertTrue(store.snapshot(SubAgentConfigKey.Global).profiles.isEmpty())
+            assertTrue(store.snapshot(live).enabled)
             assertTrue(store.snapshot(live).profiles.isEmpty())
             assertEquals(remoteBefore, remote.all)
         }
@@ -649,7 +704,7 @@ class EtaBackupRepositoryTest {
             assertTrue(config.profiles.isEmpty())
             assertTrue(config.parallelLimits.isEmpty())
             assertTrue(config.legacyParallelLimits.isEmpty())
-            assertNull(config.appliedPresetId)
+            assertTrue(config.hiddenProfileIds.isEmpty())
             beforePrefs.forEach { (key, value) -> assertEquals(value, prefs.all[key]) }
             assertEquals(original, store.snapshot(source))
             assertTrue(store.isConfigurationResetComplete())

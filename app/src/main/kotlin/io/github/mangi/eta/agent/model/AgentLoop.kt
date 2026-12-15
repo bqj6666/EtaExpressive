@@ -126,6 +126,9 @@ internal class AgentLoop(
     private var toolCallValidator = AgentToolCallValidator(tools, unavailableToolGroups)
     private val delegationArgumentRepair = AgentDelegationArgumentRepair()
     private val invalidToolArgumentsGuard = AgentInvalidToolArgumentsGuard()
+    private val repeatedToolFailureGuard = AgentRepeatedToolFailureGuard()
+    private var repeatedFailureStopMessage: String? = null
+    private var repeatedFailureBlockedInBatch = 0
     private var shellFailureState = AgentShellFailureGuard.State()
     private var toolDiagnosticAttempt: AgentToolCallDiagnostics.Attempt? = null
     private var shellFailureStopMessage: String? = null
@@ -133,6 +136,8 @@ internal class AgentLoop(
     private val accumulatedReasoning = StringBuilder()
     private val sensitiveToolCallIds = linkedSetOf<String>()
     private var pendingToolImageMessage: JSONObject? = null
+    /** 子代理媒体交付物：模型只在正文里写了路径时，最终答复补回可直接渲染的 Markdown。 */
+    private val replyMediaMarkdown = linkedSetOf<String>()
     private val incompleteText = sortedMapOf<Int, String>()
     private var responseStored = false
 
@@ -751,14 +756,27 @@ internal class AgentLoop(
                 }
                 // Rebuild a model request only after the entire tool batch is paired.
                 val invalidStop = invalidToolArgumentsGuard.stopMessage
+                val repeatedStop = repeatedFailureStopMessage
                 val shellStop = shellFailureStopMessage
                 if (invalidStop != null && invalidArgumentsInBatch > 0) {
+                    // 参数守卫已经决定收口；清掉同批的重复失败待办，避免重连后误触发。
+                    repeatedFailureStopMessage = null
+                    repeatedFailureBlockedInBatch = 0
                     retryPostToolFailure(round, AgentInvalidToolArgumentsGuard.STOP_CODE, invalidStop)
+                } else if (repeatedStop != null && repeatedFailureBlockedInBatch > 0) {
+                    // 同一调用已执行失败到上限：本批完整配对后按错误重连策略收口，
+                    // 不再执行第 4 次完全相同的调用。
+                    repeatedFailureStopMessage = null
+                    repeatedFailureBlockedInBatch = 0
+                    retryPostToolFailure(round, AgentRepeatedToolFailureGuard.REPEATED_FAILURE_CODE, repeatedStop)
                 } else if (shellStop != null && shellFailuresInBatch > 0) {
                     retryPostToolFailure(round, AgentShellFailureGuard.STOP_CODE, shellStop)
                 } else if (postToolReconnect != null && invalidArgumentsInBatch == 0 && shellFailuresInBatch == 0) {
                     finishPostToolReconnect("succeeded")
                     invalidToolArgumentsGuard.clearExhaustion()
+                    repeatedToolFailureGuard.reset()
+                    repeatedFailureStopMessage = null
+                    repeatedFailureBlockedInBatch = 0
                     shellFailureStopMessage = null
                 }
                 interruptedTextPrefix.setLength(0)
@@ -819,9 +837,10 @@ internal class AgentLoop(
             }
 
             finishPostToolReconnect("succeeded")
-            onEvent(AgentEvent.RunFinished(round = round, contentChars = content.length, generatedAtMillis = System.currentTimeMillis()))
+            val finalContent = deliverReplyMedia((interruptedTextPrefix.toString() + assistantMessage.optString("content")).trim())
+            onEvent(AgentEvent.RunFinished(round = round, contentChars = finalContent.length, generatedAtMillis = System.currentTimeMillis()))
             return Result(
-                content = (interruptedTextPrefix.toString() + assistantMessage.optString("content")).trim(),
+                content = finalContent,
                 reasoningContent = reasoningSnapshot(),
                 sensitiveToolCallIds = sensitiveToolCallIds.toSet(),
             )
@@ -1278,6 +1297,9 @@ internal class AgentLoop(
         onEvent(AgentEvent.ContextCompactionStarted(round, config.modelDisplayName.ifBlank { config.model }))
         var savedCheckpoint: String? = null
         var compactionStage = "archive"
+        // 标记不拼进 rewritten：dropLast 只应裁掉保留尾，标记必须单独插在尾部之前。
+        var compactionMarker: String? = null
+        var compactionDocsMarker: String? = null
         runCatching { io.github.mangi.eta.core.AndroidAgentLogger.info(
             "运行中压缩开始：round=$round，选中=$cut，保留=${history.size - cut}，" +
                 "保留估算=${AgentCompressionBoundary.retainedTokens(history, cut)}/${AgentCompressionBoundary.retainedTokens(history, 0)}，" +
@@ -1337,9 +1359,16 @@ internal class AgentLoop(
                 AgentToolGroups.toolNamesFromToolCallsJson(durablePrefix.map { it.toolCallsJson }),
                 dynamicToolGroupsProvider(),
             )
-            AgentToolGroups.openedGroupsMarker(markerGroups)
-                ?.let { content -> withPointers + AgentModelClient.ConversationMessage(role = "system", content = content) }
-                ?: withPointers
+            compactionMarker = AgentToolGroups.openedGroupsMarker(markerGroups)
+            // 缓存优先档下工具 schema 只存在于工具结果里；压缩会把它摘要掉，
+            // 因此把前缀里出现过的 tool_docs 保留成一条 system 标记（保留尾已有的不重复）。
+            compactionDocsMarker = AgentToolDocsMarker.marker(
+                durablePrefix,
+                AgentToolDocsMarker.documentedNames(
+                    tail.flatMap { listOf(it.content, it.contentJson) },
+                ),
+            )
+            withPointers
         } catch (failure: Exception) {
             savedCheckpoint?.let { runCatching { compactionArchive?.record(it, "failed") } }
             if (runController.isCancelled || Thread.currentThread().isInterrupted || failure is InterruptedException ||
@@ -1360,6 +1389,15 @@ internal class AgentLoop(
         prefixJson.forEach(messages::put)
         newPrefix.forEach { messages.put(AgentConversationCodec.toJsonObject(it)) }
         keptJson.forEach(messages::put)
+        // 标记追加在保留尾之后（与 AgentAppState 同序）；旧实现把它拼在 rewritten 末尾，
+        // 被 dropLast 一并裁掉。放在尾部也避免插进 tool_call / tool_result 之间。
+        listOfNotNull(compactionMarker, compactionDocsMarker).forEach { content ->
+            messages.put(
+                AgentConversationCodec.toJsonObject(
+                    AgentModelClient.ConversationMessage(role = "system", content = content),
+                ),
+            )
+        }
         lastUsage = null
         requestBudget.contextReplaced()
         hasDisplayCloudReceipt = false
@@ -1457,6 +1495,21 @@ internal class AgentLoop(
         toolCalls: List<AgentModelClient.ToolCall>,
         outcomes: MutableList<ToolOutcome>,
     ) {
+        // 批量删除的硬底线：与审查模式无关。OFF 表达的是「逐次不要打扰」，
+        // 不等于允许一次误删一批；模型把「先删掉重建」执行成 10 条删除时，
+        // 用户只能中途 stop，留下半完成状态。这里整批拦下，要求先确认。
+        val destructiveDeletes = toolCalls.count { isBulkDestructiveTool(it) }
+        if (destructiveDeletes >= BULK_DESTRUCTIVE_THRESHOLD) {
+            val message = "同一批里有 $destructiveDeletes 个删除操作，已整体拦下，未做任何改动。" +
+                "批量删除容易在日期或范围核对出错时造成大范围误删；" +
+                "请先用 ask_user 列出将删除的条目（标题与时间）并取得明确同意，再分批执行" +
+                "（每批不超过 ${BULK_DESTRUCTIVE_THRESHOLD - 1} 条）。" +
+                "如果这些条目是你在本轮刚创建的，不要用删除来修正日期：先核对目标日期，再决定是否重建。"
+            toolCalls.forEach { call ->
+                outcomes += rejectedToolOutcome(round, call, BULK_DESTRUCTIVE_CONFIRMATION_CODE, message)
+            }
+            return
+        }
         val parallel = AgentPureReadTools.parallelIndices(toolCalls.map { it.name })
         if (parallel.isEmpty()) {
             toolCalls.forEachIndexed { index, call -> outcomes += executeTool(round, call, index) }
@@ -1498,6 +1551,16 @@ internal class AgentLoop(
         check(outcomesArray.none { it == null }) { "并行工具批次缺少结果" }
     }
 
+    /**
+     * 会成批造成不可逆个人数据删除的工具。MCP 工具名是动态的，按 `delete` 段兜底；
+     * 只用于「同一批数量过多」的硬底线，不替代逐工具的审查策略。
+     */
+    private fun isBulkDestructiveTool(call: AgentModelClient.ToolCall): Boolean {
+        // 渐进加载档会把组内工具收在 tool_call 壳里，必须按真实名判定。
+        val name = AgentSensitiveToolPolicy.resolveName(call.name, call.argumentsJson)
+        return name in BULK_DESTRUCTIVE_TOOLS || (name.startsWith("mcp_") && name.contains("delete"))
+    }
+
     private fun pureReadWorkers(toolCount: Int, parallelCount: Int): java.util.concurrent.ExecutorService =
         java.util.concurrent.Executors.newFixedThreadPool(
             minOf(MAX_PARALLEL_READ_TOOLS, parallelCount, toolCount),
@@ -1536,6 +1599,31 @@ internal class AgentLoop(
         if (toolCall.name == AgentDelegationArgumentRepair.TOOL && delegationArgumentRepair.disabled) {
             // Exhaustion was already reported. Complete protocol pairing without another failed card.
             return ToolOutcome(toolCall, delegationArgumentRepair.reject("本轮委派已停用", round))
+        }
+        // 占位检测必须早于 schema 校验：delete_calendar_event 这类「按 id 或标题定位」的工具
+        // 所有参数都是可选的，{"redacted":true,...} 能通过校验并直接进执行器，最后只得到
+        // 一条「请提供 event_id」的业务错误。模型会把它误判成参数丢失而原样重试，所以要在
+        // 执行前按真实工具名截住，走既有的占位纠正文案。非敏感工具（如 tool_call 壳）没有
+        // 脱敏历史，仍由下方校验失败后的分支处理。
+        if (toolCallValidator.declares(toolCall.name) &&
+            AgentSensitiveToolPolicy.isSensitive(toolCall.name, toolCall.argumentsJson) &&
+            AgentConversationCodec.isRedactedArgumentsPlaceholder(toolCall.argumentsJson)
+        ) {
+            val hint = invalidToolArgumentsGuard.rejectRedactedPlaceholder(displayToolName(toolCall))
+            return rejectedToolOutcome(round, toolCall, hint.code, hint.message)
+        }
+        // 已经真正执行过、但持续返回同一失败码的调用：第 maxFailures 次之后不再执行。
+        // 与参数守卫分开计数——这些调用通过了 schema，参数守卫看不到它们。
+        if (toolCall.name != AgentDelegationArgumentRepair.TOOL) {
+            val repeated = repeatedToolFailureGuard.rejectIfRepeated(
+                toolName = displayToolName(toolCall),
+                argumentsJson = toolCall.argumentsJson,
+            )
+            if (repeated != null) {
+                repeatedFailureBlockedInBatch += 1
+                repeatedFailureStopMessage = repeatedToolFailureGuard.stopMessage ?: repeated.message
+                return rejectedToolOutcome(round, toolCall, repeated.code, repeated.message)
+            }
         }
         val validationError = toolCallValidator.validate(toolCall)
         toolDiagnosticAttempt?.validation(toolCall, validationError == null, toolIndex)
@@ -1591,18 +1679,21 @@ internal class AgentLoop(
             }
             // 模型把历史脱敏占位 {"redacted":true} 当真实参数回传时，通用校验文案只说
             // 「缺少必填字段」，模型看不出自己错在哪（真实会话里照抄占位白耗过一轮）。
-            // 换成定向说明：占位是历史形态、不可照抄 + 正确的重调方式；预算仍走 reject
-            // 的硬停计数，不给无限重试。
-            val rejectionError = if (AgentConversationCodec.isRedactedArgumentsPlaceholder(toolCall.argumentsJson)) {
-                "arguments 是历史脱敏占位（{\"redacted\":true}），不是真实参数：敏感工具的参数只在" +
-                    "执行它的回合内可见，之后在历史里一律显示为该占位。重新调用时请按该工具的参数文档" +
-                    "自行构造 arguments（经 tool_call 转发的组工具还需给出回执里列出的 name），" +
-                    "不要把占位原样回传。"
-            } else validationError
+            // 占位是持久化层的历史形态，不是模型构造的参数；单独计数、升级文案，
+            // 不占 3 次参数硬停预算，避免一次跨 run 误读直接终止整轮并触发错误重连。
+            if (AgentConversationCodec.isRedactedArgumentsPlaceholder(toolCall.argumentsJson)) {
+                val hint = invalidToolArgumentsGuard.rejectRedactedPlaceholder(toolCall.name)
+                return rejectedToolOutcome(
+                    round = round,
+                    toolCall = toolCall,
+                    code = hint.code,
+                    message = hint.message,
+                )
+            }
             val rejection = invalidToolArgumentsGuard.reject(
                 toolName = toolCall.name,
                 declared = declared,
-                validationError = rejectionError,
+                validationError = validationError,
             )
             invalidArgumentsInBatch++
             return rejectedToolOutcome(
@@ -1649,6 +1740,11 @@ internal class AgentLoop(
         if (shellFailureStopMessage == null) shellFailureStopMessage = shellDecision.stopMessage
         if (shellDecision.stopMessage != null) shellFailuresInBatch++
         val result = shellDecision.result
+        result.replyMarkdown.split("\n\n").filter { it.isNotBlank() }.forEach { replyMediaMarkdown.add(it) }
+        // 只记录真正执行过的结果：参数校验/占位/熔断拒绝都走 rejectedToolOutcome，不参与计数。
+        if (toolCall.name != AgentDelegationArgumentRepair.TOOL) {
+            repeatedToolFailureGuard.observe(displayToolName(toolCall), toolCall.argumentsJson, result)
+        }
         // Record what the model actually receives, plus the pre-guard code for comparison.
         toolDiagnosticAttempt?.result(toolCall, result, toolIndex, rawResult)
         if (result.sensitive || AgentSensitiveToolPolicy.isSensitive(toolCall.name, toolCall.argumentsJson)) {
@@ -1768,6 +1864,23 @@ internal class AgentLoop(
     }
 
     /**
+     * 子代理已经交付的图片/视频必须让用户看见。
+     *
+     * 工具结果里的 `delivery_markdown` 只在当前 run 内存里保留；模型偶尔会把它概括成
+     * 文件路径，因此收束时把尚未以图片语法出现的交付物补回正文末尾。已经渲染过的
+     * 路径不重复追加，避免同一张图出现两次。
+     */
+    private fun deliverReplyMedia(content: String): String {
+        if (replyMediaMarkdown.isEmpty()) return content
+        val missing = replyMediaMarkdown.filterNot { markdown ->
+            val path = markdown.substringAfter("](", "").substringBeforeLast(')')
+            path.isNotBlank() && Regex("!\\[[^\\]]*\\]\\(" + Regex.escape(path) + "\\)").containsMatchIn(content)
+        }
+        return if (missing.isEmpty()) content
+        else listOf(content, missing.joinToString("\n\n")).filter { it.isNotBlank() }.joinToString("\n\n")
+    }
+
+    /**
      * 工具结果在写入历史前就限长。
      *
      * 压缩只在云端回执 ≥80% 时才裁剪超长结果；在那之前 shell / read_file / fetch_url 的正文
@@ -1875,5 +1988,14 @@ internal class AgentLoop(
         /** 历史段指纹取样的头/尾消息条数：中段改写靠总字符数捕捉。 */
         private const val PREFIX_DIGEST_HEAD = 8
         private const val PREFIX_DIGEST_TAIL = 2
+
+        /** 同一批删除达到该数量时整体拦下，要求先向用户确认（与审查模式无关）。 */
+        private const val BULK_DESTRUCTIVE_THRESHOLD = 3
+        private const val BULK_DESTRUCTIVE_CONFIRMATION_CODE = "BULK_DESTRUCTIVE_CONFIRMATION_REQUIRED"
+        private val BULK_DESTRUCTIVE_TOOLS = setOf(
+            "delete_calendar_event",
+            "delete_alarm",
+            "delete_note",
+        )
     }
 }

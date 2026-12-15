@@ -4,6 +4,295 @@ All notable changes to **EtaExpressive** are documented here. Entries are groupe
 
 <!-- Ordered newest-first; generated from git tag history. -->
 
+## [v5.8.0] - 2026-12-11
+
+**⚠️ 包名变更（Breaking Change）** — 本版起应用包名从 `io.github.mangi.eta` 改为 `io.github.samfic.etaexpressive`，
+与上游分叉为独立应用。**不会覆盖安装旧版**，两者可共存；**旧版数据不会自动迁移**，需要手动导出/导入一次（见下方迁移步骤）。
+若你是首次安装或只想保留新包，直接安装即可，无需迁移。
+
+### 如何从旧版（io.github.mangi.eta）迁移数据
+
+1. **打开旧版应用**（图标仍是原来的那个）→ 设置 → 数据备份 → **导出**，勾选「包含应用数据」保存备份文件。
+   - 建议**不要**勾选「Linux 环境」和已下载模型：这两样体积大且可重建，导出包更小、导入更稳。
+   - 需要保留 Linux 环境的话，在导入前先给新应用授予 Root 权限。
+2. **安装新版**（本版，包名 `io.github.samfic.etaexpressive`）。它会作为独立应用出现，不覆盖旧版。
+3. **打开新版** → 设置 → 数据备份 → **导入**，选择刚才导出的备份文件。
+   - 对话、提供商、助手、技能、MCP、配方、附件等会一并恢复。
+   - **API Key 默认脱敏，导入后需重新填写**。若想在旧版导出时就带上密钥，勾选「包含 API Key」
+     —— 这样密钥会以明文写进备份文件、导入后自动恢复，无需重填。**但备份文件本身不加密，
+     明文密钥会随文件离开设备（网盘、聊天工具、换机传输），请自行评估并保管好文件。**
+4. **重新启用模块**：在 LSPosed 中为**新包**重新启用模块并勾选作用域（模块身份按包名注册，换包名后是全新未启用项），
+   同时建议停用旧包的模块，避免新旧同时 Hook 造成冲突。
+5. 重新授予无障碍、默认助手、电源键入口等系统级授权；Linux 环境如需要可在新应用内重新安装。
+
+导入时若「Linux 环境」或「模型」因缺少 Root / 空间等原因失败，新版**只跳过该项并在结果里提示原因**，
+不再因单个大件失败而回滚整包——核心数据照常生效。
+
+### Added
+
+- feat(hook): SystemUI 层放行焦点通知白名单，超级岛在更多场景稳定出现（778f429cd）
+
+- feat(hook): 电源键唤醒按主应用可见性分流，并提示超级小爱唤醒开关（fdaba515e）
+
+- feat(pickup): 屏幕取码结果页内一键反馈识别有误（65d45e4a3）
+
+- feat(agent): 工具渐进加载回执按预算带参数文档，中文关键词可搜（f643b9fff）
+
+### Fixed
+
+- **fix(app): 包名分叉为 `io.github.samfic.etaexpressive`**，安装包名身份引用全部改为动态推导，
+  修复新包跨应用绑定旧包服务、语音助手/无障碍登记失效等静默问题（699489b35）
+
+- fix(backup): 含配方的备份无法导入——暂存白名单漏了 `recipes/*.json`（3ddf381ee）
+
+- fix(backup): 导入不再因 Agent Runtime 不可用而直接拒绝（2a6143543）
+
+- fix(backup): Linux 环境与模型恢复失败改为跳过并上报，不拖垮整包（af2f6d3cf）
+
+- fix(i18n): 修复 `trace_chars_wan` 三语占位符不一致（8998f2cdf）
+
+- fix(tools): 米家设置页无状态时不再渲染空占位，消除开关卡与房间卡双倍间距（13ea699f8）
+
+- fix(voice): 取码反馈 chip 上提 20dp，收敛 composer 首行顶部空隙（b72f6e6a9）
+
+### Changed
+
+- chore(release): Release 草稿附件改名为 `EtaExpressive-<tag>-universal.apk`（772f099d4）
+
+- perf(chats): 会话管理页成员行懒挂载，消除首帧同步组合全部行（56fa7f136）
+
+- fix(hook): 「系统默认助手」改称「厂商默认助手」，消除歧义（8b63e89fc）
+
+## [v5.7.9] - 2026-12-11
+
+v5.7.8 之后 25 个提交的功能与修复批（含发版 verify 暴露的 3 处过期断言同步）。功能上子代理媒体交付链路补齐（自动等待终态、桥接层透传交付物与取消信号）、取码识别规则完整链路、self-improving-agent 运行时底座、主页落点模式；
+设置与工具区收敛一批交互细节：米家账号授权组沉底、语音分区选择器等分铺满、子代理与远程代理列表尾槽精简；
+修复米家授权头 401、停止与失败路径补写模型历史、电源键唤起对账、删除后列表原位刷新等。
+
+### Added
+
+- feat(settings): 新增「主页落点模式」，可切回调度台上线前的普通新建会话主页（c73ecafa9）
+
+- feat(agent): 子代理媒体任务自动等待终态并内联交付图片（c25c1c353）
+
+- feat(pickup): 取码识别规则完整链路——规则工具、设置页与串行化写（b2f24ef7b）
+
+- feat(agent): self-improving-agent 运行时底座——失败自动落盘 + 提示摘录（97ed67d28）
+
+- feat(agent): 运行时桥接层透传子代理媒体交付物与取消信号（af63544ee）
+
+- feat(voice): 屏幕预设强词与厂商包名扩充，短无障碍文本提前定序（fae94865f）
+
+- feat(mijia): 账号授权组沉到设置页底部（eda791a2d）
+
+- feat(voice): 分区选择器改三段等分铺满屏宽（e83ae7c12）
+
+### Changed
+
+- refactor(settings): 主页落点模式副标题移入菜单第二行（22438bbca）
+
+### Fixed
+
+- fix(pickup): 取件码识别兼容引号包裹与内置快递词兜底（ab6069dcb）
+
+- fix(systemizer): KernelSU 元模块禁用或缺 metainstall.sh 时拒绝安装（0c048019e）
+
+- fix(agent): 停止与失败路径补写用户轮与 steer 进模型历史（bc3c60f05）
+
+- fix(hook): 电源键助理唤起改走透明桥 Activity 并修正显式选择对账（64e023567）
+
+- fix(ui): 多选态隐藏导航箭头 + 轮次跳转按钮点击后重置自隐藏倒计时（f183f7406）
+
+- fix(ui): 删除后列表原位刷新，不再跳回顶部（a78f709e8）
+
+- fix(systemizer): 只在安装成功后记「用过」并修正权限检查签名（611220dd2）
+
+- fix(pickup): 规则页品牌组空态按 surface 参与圆角计算（e99a6badc）
+
+- fix(agent): 原生组回执按档位与权限复查成员可用性（fb94a885b）
+
+- fix(mijia): Authorization 头 Bearer 后去掉空格避免 401（7a35532fa）
+
+- fix(agent): 移除子代理列表禁用徽标（3ea3d1a7e）
+
+- fix(agent): 远程代理普通态去掉行尾删除按钮（5b876a985）
+
+- fix(pickup): 模板语法错误回 TEMPLATE_INVALID，不再被兜底 catch 改写成 INVALID_ARGUMENT（29954dbbc）
+
+- test(agent): 同步 pickup_rule 目录归属、result 反射 cancelled 参数与 token 预算上界（556d59c7e）
+
+### Docs
+
+- docs: AGENTS.md 编译措辞收紧为「不要编译」（79243b9d9）
+
+## [v5.7.8] - 2026-12-08
+
+Agent 工具调用的两条防重试修复。「按 id 或标题/时间定位」类工具的 schema 约束前移到本地校验；
+真正执行过、同参数同错误码连续失败 3 次后熔断，不再原地重试到用户手动停止。
+
+### Fixed
+
+- fix(agent): 定位类工具 schema 加 anyOf，至少一组定位字段必填（5ec7c85a）
+
+- fix(agent): 同参数同错误码连续失败 3 次后熔断重试（45d010f5）
+
+## [v5.7.7] - 2026-12-08
+
+v5.7.6 之后 12 个提交的功能与修复批。功能上 MCP 服务器详情支持编辑既有服务器、工具列表多选批量启停、最终回复页脚展示本轮对话耗时；
+重构模型能力判定下沉到场景选择器、语音设置页按能力重划为合成/识别/对话三分区；
+修复日程搜索 event_ids 摊平、压缩模型按对话能力筛选、批量删除硬底线、思考卡片耗时重算等一批问题。
+
+### Added
+
+- feat(mcp): 服务器详情支持编辑既有服务器（a0ea1f41）
+
+- feat(mcp): 服务器详情工具列表支持多选批量启停（dff6ec65）
+
+- feat(appearance): 最终回复页脚展示本轮对话耗时（41adf627）
+
+### Changed
+
+- refactor(model): 模型能力判定改到场景选择器，供应商目录保留远端全量（6512a92b）
+
+- refactor(voice): 语音设置页按能力重划为合成/识别/对话三个分区（fe61d6cc）
+
+### Fixed
+
+- fix(agent): 补日程搜索 event_ids 摊平与压缩模型按对话能力筛选（485c087a）
+
+- fix(ui): 副标题空串归一为无副标题，并修助手编辑保存按钮不响应（0eee193f）
+
+- fix(agent): 批量删除硬底线、占位参数隔离与延迟组跨 run 恢复（ee9f8534）
+
+- fix(ui): 思考卡片耗时只在流式中收尾时重算，避免被工具等待时间越推越长（37716ee7）
+
+- fix(agents): 远程智能体多选态隐藏行尾导航箭头（d8fbc93d）
+
+- fix(provider): 翻译图片识别模型放行 Index-Translate 系列（ce130252）
+
+### Docs
+
+- docs: 重写 README 的 Fork 变化介绍（d313cf76）
+
+## [v5.7.6] - 2026-12-03
+
+v5.7.0 之后 49 个提交的功能与安全批。主线是安全加固：凭据静态加密、MCP 端点与工具执行闸门、米家 OAuth 回调校验、通知锁屏脱敏、划词翻译外部输入收紧；
+功能上翻译模型与划词翻译入口落地、应用级传统 OCR（更名端侧 OCR）、实时活动岛接管全部终态与提问提醒、RaTeX 原生公式排版；
+工具系统把渐进加载三档并为两档，行首图标语义与配色统一收敛到 `PreferenceIcon`。
+
+### Security
+
+- security: 划词翻译改落草稿并收紧外部输入（3d2ec00f）
+
+- security: 安装包同签名校验并收紧远端链接（984c92f8）
+
+- security: 凭据静态加密失败拒绝明文落盘，米家令牌同套 Keystore 口径（8d02e2de）
+
+- security(mijia): OAuth 回调严格校验并拒绝 TLS 降级（6c784c0a）
+
+- security: 收紧 MCP 端点校验与 provider 重定向（154452935）
+
+- security(tools): MCP 工具与 root 文件读写纳入危险确认闸门（bae2c92f3）
+
+- security(runtime): 通知锁屏脱敏、剪贴板标敏感、服务尽快回收非法 start（5d24367b）
+
+- security(ocr): 发布版识别日志不再输出屏幕正文（9f1a244c）
+
+### Added
+
+- feat(translate): 对话内 translate 工具、翻译模型设置与划词翻译入口（1242212b）
+
+- feat(translate): 翻译模型选择器放行无需 Key 的公共来源（ce21318d）
+
+- feat(provider): 接入 Index-Translate 公共翻译端点（e1148795）
+
+- feat(ocr): 新增应用级传统 OCR，按场景开关接入取码/唤醒/翻译/整理（76aaea09）
+
+- feat(markdown): 接入 RaTeX 原生公式排版（e1eb88d0）
+
+- feat(live): 岛接管全部终态与提问提醒，前台抑制按会话（7638cfaf）
+
+- feat(voice): 唤醒快捷预设新增「解答屏幕题目」（720895da）
+
+- feat(download): 国内镜像兜底与媒体模型下载源选择（8304f421）
+
+- feat(mcp): 分块存储大工具目录并提高发现上限（1c3715cd）
+
+- feat(agent): 将思考开关改为新草稿默认深度（cb4552d3）
+
+### Changed
+
+- refactor(ocr): 传统 OCR 更名端侧 OCR（9aff373e）
+
+- refactor(tools): 渐进加载三档并为两档，顺带收敛设置行副标题（43126a9f）
+
+- refactor(tools): 工具组参数文档改为按需读取（858a4277）
+
+- refactor(translate): 翻译图片识别并入翻译模型页，翻译模型仅开关打开时生效（131b5898）
+
+- refactor(ui): 行首图标语义统一与副标题瘦身——配置走 PreferenceIcon，详情进选项（e1e799f7）
+
+- refactor(subagent): 目录页只列代理，配置移入整屏详情（e9bc34ef）
+
+- refactor(subagent): 预设组替换为全局目录（74a51e14）
+
+- refactor(settings): 收敛语言与思考入口（573a354c）
+
+- refactor(live): 实时活动设置拆为运行与提醒两组（d8c0d05a）
+
+- refactor(ui): 岛状态改用官方圆角字形（883e5e9f）
+
+- refactor(model-tools): 优化 save_model/fetch_models 错误提示与新增结果引导（0cc5a633）
+
+### Fixed
+
+- fix(runtime): MCP 执行器与米家工具接入危险确认与设备开关（308ec022）
+
+- fix(assistant): 提升助手唤醒链路可靠性并暴露悬浮窗权限缺失（12f2fabc）
+
+- fix(provider): 中转网关按会话粘滞规则写前缀缓存键（3b694c6e）
+
+- fix(runtime): 服务回收不终止在跑会话，新增 CPU 唤醒锁与前台回升兜底（cea12493）
+
+- fix(live): 终态提醒岛优先去重，点击回跳即撤岛（6a541302）
+
+- fix(ui): 底部面板支持系统返回键关闭（4554de0b）
+
+- fix(ui): 跨模型切换保留手动推理档位（f2f74ed3）
+
+- fix(model): 输出 token 上限不再误判为上下文溢出（e9e38179 / 0f75289e）
+
+- fix(mcp): 显式记录工具发现截断并修复游标分页（054a8631）
+
+- fix(mcp): 常驻加载工具计入运行预算（4c0dadb7）
+
+- fix(device): 校验 root set_setting 写入（读回确认）并审计旋转写入（64c29699 / db5e9871）
+
+- fix(device): 阻断虚拟屏主屏回退（db5e9871）
+
+- fix(agent): 区分待定 root 探测与已拒绝授权（0fd0b6cf）
+
+- fix(root): 在运行时与工具门禁前复检历史授权（4d4dd5d6）
+
+- fix(tools): 按实际输出字节数推进 UTF-8 分块游标（23647e56）
+
+- fix(markdown): 代码块与未闭合公式中保留 TeX 定界符（b19de9f3）
+
+- fix(chat): 会话管理多选收敛到单一目标——文件夹改整组三态勾选（a55dec08）
+
+### Docs
+
+- docs(rules): 行首图标护栏 R7 执法——同组全有或全无，配色统一走 PreferenceIcon（689929f4）
+
+- docs(agents): 补充「只需写代码不用编译」的强制规则（9f18c8e1）
+
+- docs(rules): 工程纪律补大文件闸门与提交前拦截（fa9940ba / 6c04c67f）
+
+### Test
+
+- test(contract): 对齐自应用启动目标安全调用断言（194e6210）
+
+
 ## [v5.7.0] - 2026-11-24
 
 v5.6.0 之后 69 个提交的功能批：取餐码识别全链路落地并接上超级岛取码提醒，

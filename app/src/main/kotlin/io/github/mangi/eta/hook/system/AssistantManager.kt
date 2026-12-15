@@ -177,15 +177,27 @@ internal object AssistantManager {
     ): Boolean {
         val binding = assistantBindingFor(target) ?: return false
         val userId = resolveCurrentUserId()
-        if (!hasAssistantSettings(context, userId, binding)) {
+        if (!hasAssistantVoiceInteraction(context, userId, binding)) {
             logShowSessionFailure(
                 logger,
                 "${source}_${target.persistedValue}_not_active",
                 logFailures,
             ) { "$source: ${binding.displayName} 尚未成为当前用户的默认助理" }
+            // 电源键拦截侧统一 logFailures=false，失败时原本一条日志都没有；这里固定输出
+            // 两个 secure 键的实际值，长按无反应时能直接看出是「没写进去」还是「写错了键」。
+            logger.debug {
+                "$source: ${binding.displayName} 未接管 voice interaction，" +
+                    "assistant=${secureValueForLog(context, userId, ModuleConfig.SECURE_ASSISTANT)}，" +
+                    "voice_interaction_service=" +
+                    secureValueForLog(context, userId, ModuleConfig.SECURE_VOICE_INTERACTION_SERVICE) +
+                    "，期望=${binding.componentName}"
+            }
             return false
         }
-        val service = resolveVoiceInteractionService(logger, source, logFailures) ?: return false
+        val service = resolveVoiceInteractionService(logger, source, logFailures) ?: run {
+            logger.debug { "$source: voiceinteraction 服务句柄不可用，无法请求 ${binding.displayName} 会话" }
+            return false
+        }
 
         if (isKeyguardLocked(context)) {
             val launchFromKeyguardMethod = service.javaClass.methods.firstOrNull {
@@ -226,6 +238,7 @@ internal object AssistantManager {
                 "${source}_voice_service_missing_show",
                 logFailures
             ) { "$source: voiceinteraction 缺少 showSessionForActiveService" }
+            logger.debug { "$source: voiceinteraction 缺少 5 参 showSessionForActiveService，无法请求 ${binding.displayName} 会话" }
             return false
         }
 
@@ -253,6 +266,7 @@ internal object AssistantManager {
                     "${source}_voice_service_returned_false",
                     logFailures
                 ) { "$source: showSessionForActiveService 返回 false" }
+                logger.debug { "$source: showSessionForActiveService 返回 false，${binding.displayName} 会话未创建" }
             }
         }
     }
@@ -260,6 +274,19 @@ internal object AssistantManager {
     fun isAssistantConfigured(context: Context, target: PowerAssistantTarget): Boolean {
         val binding = assistantBindingFor(target) ?: return false
         return hasAssistantSettings(context, resolveCurrentUserId(), binding)
+    }
+
+    /**
+     * 当前用户实际生效的 voice interaction 实现是否为目标组件。
+     *
+     * 与 [isAssistantConfigured] 的区别：这里只看会话真正依赖的
+     * `voice_interaction_service`，不看 `assistant` 分发键。部分 ROM 把 VIMS 设为默认
+     * 助理时不会同步改写 `assistant`，双键口径会把「系统默认就是 Eta」误判成 OEM，
+     * 于是电源键被放行给厂商助手。
+     */
+    fun isAssistantVoiceInteractionActive(context: Context, target: PowerAssistantTarget): Boolean {
+        val binding = assistantBindingFor(target) ?: return false
+        return hasAssistantVoiceInteraction(context, resolveCurrentUserId(), binding)
     }
 
     fun rebuildVoiceInteractionImplementation(
@@ -403,7 +430,10 @@ internal object AssistantManager {
     ) {
         val target = Prefs.powerAssistantTarget()
         val autoConfigEnabled = Prefs.isEnabled(Prefs.Keys.ASSISTANT_AUTO_CONFIG)
-        when (assistantSelectionAction(autoConfigEnabled, target)) {
+        // 只在用户显式选过目标时才做 OEM 恢复；缺省值 OEM 表示「未配置」，
+        // 开机对账不能因此清掉用户手动设为默认助理的 Eta/Gemini（长按会直接失效）。
+        val explicitSelection = Prefs.hasExplicitPowerAssistantTarget()
+        when (assistantSelectionAction(autoConfigEnabled, target, explicitSelection)) {
             AssistantSelectionAction.RESTORE_OEM -> scheduleOemAssistantRestoration(
                 context = context,
                 userId = userId,
@@ -992,6 +1022,7 @@ internal object AssistantManager {
         hasAssistantRole(context, userId, binding)
     } ?: !hasManagedAssistantRole(context, userId)
 
+    /** 严格托管判定：两个 secure 键都指向目标才算“已被 Eta 接管”（恢复/防误接管用）。 */
     private fun hasAssistantSettings(
         context: Context,
         userId: Int,
@@ -1006,6 +1037,32 @@ internal object AssistantManager {
                 userId
             ) == binding.componentName
     }
+
+    /**
+     * 发起系统助理会话真正依赖的条件：`voice_interaction_service` 指向目标组件。
+     *
+     * `showSessionForActiveService` 解析的就是这个键对应的实现，`assistant`
+     * （ACTION_ASSIST 的分发组件）不参与会话创建。旧判定要求两个键同时等于目标，
+     * 但部分 ROM 把 VIMS 设为默认助理时不会同步改写 `assistant`（仍指向厂商助手），
+     * 双键全等会把这种合法状态误判成「未成为默认助理」，长按直接静默失败。
+     * 这里只收紧到会话必需的那一个键；[isAssistantConfigured] 等用于“是否已托管”的
+     * 判定仍保留双键口径，避免把别的助理误判成 Eta 已接管。
+     */
+    private fun hasAssistantVoiceInteraction(
+        context: Context,
+        userId: Int,
+        binding: AssistantBinding,
+    ): Boolean = getSecureStringForUser(
+        context.contentResolver,
+        ModuleConfig.SECURE_VOICE_INTERACTION_SERVICE,
+        userId,
+    ) == binding.componentName
+
+    /** secure 键的日志值：null 与空串分开显示，避免把“系统没写”当成“写成了空”。 */
+    private fun secureValueForLog(context: Context, userId: Int, key: String): String =
+        getSecureStringForUser(context.contentResolver, key, userId)
+            ?.let { if (it.isBlank()) "<empty>" else it }
+            ?: "<null>"
 
     private fun getSecureStringForUser(
         resolver: ContentResolver,

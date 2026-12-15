@@ -32,6 +32,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,6 +50,8 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.mangi.eta.R
+import io.github.mangi.eta.agent.ocr.TraditionalOcrScene
+import io.github.mangi.eta.agent.ocr.TraditionalOcrSettings
 import io.github.mangi.eta.agent.pickup.PickupCodeSettings
 import io.github.mangi.eta.data.repository.PickupCodeRecord
 import io.github.mangi.eta.data.repository.PickupCodeRepository
@@ -83,7 +86,11 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun PickupCodesScreen(onBack: () -> Unit) {
+fun PickupCodesScreen(
+    onBack: () -> Unit,
+    onOpenRules: () -> Unit = {},
+    onAskAssistant: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val view = LocalView.current
@@ -92,6 +99,8 @@ fun PickupCodesScreen(onBack: () -> Unit) {
     var completed by remember { mutableStateOf<List<PickupCodeRecord>>(emptyList()) }
     var interceptionEnabled by remember { mutableStateOf(true) }
     var localOcrOnly by remember { mutableStateOf(false) }
+    // 应用级传统 OCR 的取码场景：关闭时「纯本地识别」严格离线链路无法工作，开关置灰。
+    var traditionalOcrReady by remember { mutableStateOf(true) }
 
     // 多选态与勾选集合：入口在顶栏（Checklist→Close 原位切换），长按行也可进入。
     // 批量完成/删除逐条走既有 markCompleted()/delete()，不新建批量 API（技能页同口径）。
@@ -137,6 +146,7 @@ fun PickupCodesScreen(onBack: () -> Unit) {
         PickupCodeSettings.load(context)
         interceptionEnabled = PickupCodeSettings.interceptionEnabled
         localOcrOnly = PickupCodeSettings.localOcrOnly
+        traditionalOcrReady = TraditionalOcrSettings.isEnabledFor(context, TraditionalOcrScene.PICKUP_CODE)
     }
 
     LaunchedEffect(Unit) {
@@ -178,6 +188,7 @@ fun PickupCodesScreen(onBack: () -> Unit) {
                 }
                 item {
                     // 纯本地识别：双态摘要（开=本地 OCR 直接入库不经模型；关=模型确认保存）。
+                    // 传统 OCR 的取码场景关闭后置灰并指向模型提供商页，避免用户误以为还能离线识别。
                     EtaSwitchRow(
                         title = stringResource(R.string.pickup_local_ocr_only_title),
                         checked = localOcrOnly,
@@ -185,8 +196,25 @@ fun PickupCodesScreen(onBack: () -> Unit) {
                             PickupCodeSettings.setLocalOcrOnly(context, enabled)
                             localOcrOnly = enabled
                         },
-                        summary = stringResource(R.string.pickup_local_ocr_only_summary),
-                        summaryOff = stringResource(R.string.pickup_local_ocr_only_summary_off),
+                        enabled = traditionalOcrReady,
+                        summary = if (traditionalOcrReady) {
+                            stringResource(R.string.pickup_local_ocr_only_summary)
+                        } else {
+                            stringResource(R.string.pickup_local_ocr_only_requires_ocr)
+                        },
+                        summaryOff = if (traditionalOcrReady) {
+                            stringResource(R.string.pickup_local_ocr_only_summary_off)
+                        } else {
+                            null
+                        },
+                    )
+                }
+                item {
+                    // 规则管理是取码设置的一部分：文本模板与截图定位词都在这里收口。
+                    EtaClickableRow(
+                        title = stringResource(R.string.settings_pickup_rules_title),
+                        summary = stringResource(R.string.pickup_rules_entry_summary),
+                        onClick = onOpenRules,
                     )
                 }
             }
@@ -484,6 +512,18 @@ fun PickupCodesScreen(onBack: () -> Unit) {
         PickupEditDialog(
             record = record,
             onDismiss = { editingRecord = null },
+            onReportMisrecognition = { target ->
+                editingRecord = null
+                onAskAssistant(
+                    context.getString(
+                        R.string.pickup_rules_record_feedback_prompt,
+                        target.code,
+                        target.orderType,
+                        target.brandName ?: context.getString(R.string.pickup_rules_record_no_brand),
+                        PickupRuleFeedbackPrompts.truncateRaw(target.fullText.orEmpty()),
+                    ),
+                )
+            },
             onConfirm = { code, orderType, brandName, pickupLocation ->
                 val id = record.id
                 scope.launch {
@@ -603,6 +643,7 @@ private fun PickupRecordRow(
 private fun PickupEditDialog(
     record: PickupCodeRecord,
     onDismiss: () -> Unit,
+    onReportMisrecognition: (PickupCodeRecord) -> Unit,
     onConfirm: (code: String, orderType: String, brandName: String, pickupLocation: String) -> Unit,
 ) {
     // 初始值随编辑目标重建：remember 锚定记录 id，换行编辑自动重置表单。
@@ -672,6 +713,12 @@ private fun PickupEditDialog(
                         onClick = { typeIndex = index },
                         label = { Text(text = type) },
                     )
+                }
+            }
+            // 只有通知/截图链路留下的原文才能让模型判断识别错在哪；手动录入没有原文。
+            if (!record.fullText.isNullOrBlank()) {
+                TextButton(onClick = { onReportMisrecognition(record) }) {
+                    Text(text = stringResource(R.string.pickup_rules_record_feedback))
                 }
             }
         },

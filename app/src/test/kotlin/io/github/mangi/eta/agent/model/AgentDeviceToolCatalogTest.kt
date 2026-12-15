@@ -2,6 +2,7 @@ package io.github.mangi.eta.agent.model
 
 import io.github.mangi.eta.agent.tool.AgentToolCapabilities
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -40,13 +41,15 @@ class AgentDeviceToolCatalogTest {
         // 日程组的工具本体被延迟，但个人数据开关开着，所以目录里留一个 tools_use_group
         // 供模型打开它。少了这个入口，日程能力就永远开不出来。
         // tools_search（按工具渐进加载档）与 tools_use_group 同一门面：有可打开组即常驻下发。
+        // pickup_code / pickup_rule 走自己的门禁，不随延迟组收起：个人数据开关放行即常驻。
         assertEquals(
             AgentDeviceToolCatalog.personalReadToolNames() +
                 AgentDeviceToolCatalog.deviceStateReadToolNames() +
                 setOf(AgentMediaSearchToolCatalog.SEARCH_MEDIA) +
                 AgentToolGroupCatalog.USE_GROUP +
                 AgentToolSearchCatalog.SEARCH +
-                setOf(AgentPickupCodeToolCatalog.PICKUP_CODE),
+                setOf(AgentPickupCodeToolCatalog.PICKUP_CODE) +
+                setOf(AgentPickupRuleToolCatalog.PICKUP_RULE),
             personalOnly,
         )
 
@@ -78,7 +81,8 @@ class AgentDeviceToolCatalogTest {
                 AgentDeviceToolCatalog.deviceStateReadToolNames() +
                 setOf(AgentMediaSearchToolCatalog.SEARCH_MEDIA) +
                 AgentToolGroups.CALENDAR_GROUP.toolNames +
-                setOf(AgentPickupCodeToolCatalog.PICKUP_CODE),
+                setOf(AgentPickupCodeToolCatalog.PICKUP_CODE) +
+                setOf(AgentPickupRuleToolCatalog.PICKUP_RULE),
             names(deviceTools = false, personalTools = true),
         )
     }
@@ -98,7 +102,8 @@ class AgentDeviceToolCatalogTest {
                 setOf(AgentMediaSearchToolCatalog.SEARCH_MEDIA) +
                 AgentToolGroupCatalog.USE_GROUP +
                 AgentToolSearchCatalog.SEARCH +
-                setOf(AgentPickupCodeToolCatalog.PICKUP_CODE),
+                setOf(AgentPickupCodeToolCatalog.PICKUP_CODE) +
+                setOf(AgentPickupRuleToolCatalog.PICKUP_RULE),
             withheld,
         )
 
@@ -196,6 +201,53 @@ class AgentDeviceToolCatalogTest {
 
         assertFalse("eta_author_tool" in tools)
         assertFalse("eta_list_recipes" in tools)
+    }
+
+    @Test fun locatorToolsRequireAtLeastOneLocatorField() {
+        // 「按 id 或标题/时间定位」的工具如果所有参数都可选，空参数与历史脱敏占位都能
+        // 通过 schema 进入执行器；anyOf 把约束前移到本地校验。
+        val catalog = AgentToolCatalog.build(
+            basicTools = false,
+            terminalTools = false,
+            browserTools = false,
+            screenTools = false,
+            deviceTools = true,
+            personalTools = true,
+            extensionsTools = false,
+            capabilities = AgentToolCapabilities(rootAvailable = true, lsposedAvailable = true),
+            openedToolGroups = AgentToolGroups.allIds,
+        )
+        val byName = (0 until catalog.length()).associate { index ->
+            catalog.getJSONObject(index).getJSONObject("function").getString("name") to
+                catalog.getJSONObject(index).getJSONObject("function").getJSONObject("parameters")
+        }
+        mapOf(
+            "delete_calendar_event" to listOf(listOf("event_id"), listOf("match_title")),
+            "update_calendar_event" to listOf(listOf("event_id"), listOf("match_title")),
+            "delete_alarm" to listOf(listOf("alarm_id"), listOf("match_time"), listOf("match_label")),
+            "update_alarm" to listOf(listOf("alarm_id"), listOf("match_time"), listOf("match_label")),
+            "set_alarm_enabled" to listOf(listOf("alarm_id"), listOf("match_time"), listOf("match_label")),
+            "update_alarm_time" to listOf(listOf("alarm_id"), listOf("match_time"), listOf("match_label")),
+        ).forEach { (name, expectedBranches) ->
+            val anyOf = requireNotNull(byName.getValue(name).optJSONArray("anyOf")) {
+                "$name 必须声明 anyOf 定位字段"
+            }
+            val branches = (0 until anyOf.length()).map { index ->
+                val required = anyOf.getJSONObject(index).getJSONArray("required")
+                (0 until required.length()).map(required::getString)
+            }
+            assertEquals(expectedBranches, branches)
+        }
+        val emptyDelete = AgentToolCallValidator(
+            JSONArray().put(
+                JSONObject()
+                    .put("type", "function")
+                    .put("function", JSONObject()
+                        .put("name", "delete_calendar_event")
+                        .put("parameters", byName.getValue("delete_calendar_event"))),
+            ),
+        ).validate(AgentModelClient.ToolCall("", "delete_calendar_event", "{}"))
+        assertTrue(requireNotNull(emptyDelete).contains("anyOf"))
     }
 
     @Test fun onDeviceActionModelIsNotPartOfAnyConversationModelCatalog() {

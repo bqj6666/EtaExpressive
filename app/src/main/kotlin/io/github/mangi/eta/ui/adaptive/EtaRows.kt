@@ -91,9 +91,11 @@ fun EtaSwitchRow(
         // 标题 / 摘要不再显式覆盖排版，直接用官方 SegmentedListItem 令牌
         // （ItemLabelTextFont = bodyLarge、ItemSupportingTextFont = bodyMedium + onSurfaceVariant）。
         content = { Text(text = title) },
+        // 空串等同于「没有副标题」（规范 §2.16）：传 "" 会照样渲染空 Text，把行撑成
+        // 双行文字高度（有/无副标题的开关行走同样高度）。null 与 "" 行为一致。
         supportingContent = when {
-            !checked && summaryOff != null -> ({ Text(text = summaryOff) })
-            summary != null -> ({ Text(text = summary) })
+            !checked && !summaryOff.isNullOrBlank() -> ({ Text(text = summaryOff) })
+            !summary.isNullOrBlank() -> ({ Text(text = summary) })
             else -> null
         },
         trailingContent = {
@@ -117,6 +119,8 @@ fun EtaSwitchRow(
  * 需要纵向补偿的动作行显式传 [EtaActionRowPadding]（仅对话流工作气泡）。
  *
  * @param showChevron 是否在尾部显示箭头（展开型条目通常自带尾部图标，可置 false）。
+ *        默认为 true；多选态等整行不再进入详情的场景必须显式置 false 或
+ *        `!selectionMode`——即使 [endActions] 已换成 Checkbox，默认箭头仍会追加。
  * @param leading 前导内容（图标等）；走分段行的 `leadingContent`。
  * @param contentPadding 覆盖默认内边距（如展开项内部的紧凑行）。
  * @param highlight 命中词（如搜索关键词）；标题与摘要里的命中片段会被标色加粗，
@@ -152,7 +156,8 @@ fun EtaClickableRow(
     // 显式类型：let 返回嵌套 lambda 时推断器会落到 Nothing?。
     val hapticClick: (() -> Unit)? = onClick?.let { click -> { TouchHaptics.click(view); click() } }
     val titleText = highlightedText(title, highlight)
-    val summaryText = summary?.let { highlightedText(it, highlight) }
+    // 空串等同没有副标题（规范 §2.16）：否则空 Text 仍占一行，行高变成双行。
+    val summaryText = summary?.takeIf { it.isNotBlank() }?.let { highlightedText(it, highlight) }
     // 破坏性行的标题取官方 error 角色色；普通行交给官方 ListItem 的 contentColor。
     val titleColor = if (destructive) MaterialTheme.colorScheme.error else Color.Unspecified
     val trailingContent: (@Composable () -> Unit)? = if (endActions != null || showChevron) {
@@ -215,8 +220,11 @@ fun EtaClickableRow(
  *
  * @param description 行的无障碍描述（TalkBack 播报与测试定位用）；挂在行本体的合并语义节点上，
  *        与 [SubAgentSettingsRow] 等兄弟行的 contentDescription 约定一致。
- * @param itemSummaries 菜单条目的第二行副标题（与 [items] 一一对应，null 表示该条不显示副标题）。
- *        走官方 [SelectableDropdownMenuItem.supportingText] 槽，不另造两行菜单。
+ * @param summary 行内副标题。能省则省：标题与行尾值已说清时不传；只在需要一句短说明时传
+ *        （与档位无关的整体说明，或随选中项变化的短效果）。详细解释不要写在这里。
+ * @param itemSummaries 各档位的一句话说明（与 [items] 一一对应，null 表示该档没有说明）。
+ *        只出现在菜单条目的第二行（[SelectableDropdownMenuItem.supportingText] 槽），
+ *        不复制到行内——详情收进选项里，展开才看到。不另造两行菜单。
  *
  * 轻触反馈（展开菜单、选中条目）由本行自己触发，调用方**不要**在 `onItemSelected`
  * 或 `onClick` 里再写 `TouchHaptics.click`。
@@ -272,7 +280,8 @@ fun EtaSegmentedDropdownRow(
             // 摘要的官方禁用态同步；此前硬编码 onSurfaceVariant，总开关关掉后
             // 下拉行图标仍全亮，与周围禁用内容脱节。
             leadingContent = icon?.let { { PreferenceIcon(icon = it, enabled = enabled) } },
-            supportingContent = summary?.let { { Text(it) } },
+            // 空串等同没有副标题（规范 §2.16），不占第二行高度。
+            supportingContent = summary?.takeIf { it.isNotBlank() }?.let { { Text(it) } },
             trailingContent = {
                 Text(
                     text = if (hasItems && safeIndex >= 0) items[safeIndex] else "",
@@ -301,9 +310,10 @@ fun EtaSegmentedDropdownRow(
                 SelectableDropdownMenuItem(
                     text = { Text(text) },
                     // 官方支持文本槽：菜单项第二行短说明，未给副标题时保持单行。
-                    supportingText = itemSummaries?.getOrNull(index)?.let { subtitle ->
-                        { Text(text = subtitle) }
-                    },
+                    // 空串等同没有说明（规范 §2.16），菜单项不占第二行。
+                    supportingText = itemSummaries?.getOrNull(index)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { subtitle -> { Text(text = subtitle) } },
                     selected = index == safeIndex,
                     onClick = {
                         if (index in items.indices) {

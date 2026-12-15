@@ -11,6 +11,7 @@ import io.github.mangi.eta.agent.model.AgentModelClient
 import io.github.mangi.eta.data.model.Model
 import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.model.ProviderSetting
+import io.github.mangi.eta.data.model.ProviderSourceTypes
 import io.github.mangi.eta.data.model.SpeechSynthesisModels
 import io.github.mangi.eta.data.provider.ProviderSourceRegistry
 import java.text.NumberFormat
@@ -44,6 +45,7 @@ internal data class AgentModelOptionUi(
     val displayName: String,
     val contextWindow: Int?,
     val preferredReasoningEffort: ReasoningEffort? = null,
+    val supportsChatTurn: Boolean = true,
     val supportsVision: Boolean = true,
     val supportsImageGeneration: Boolean = false,
     val supportsVideo: Boolean = false,
@@ -51,6 +53,23 @@ internal data class AgentModelOptionUi(
     val gptSpeedSupported: Boolean = false,
     val requestEndpoint: io.github.mangi.eta.agent.model.EndpointKind = io.github.mangi.eta.agent.model.EndpointKind.CHAT_COMPLETIONS,
 )
+
+/**
+ * 是否可作为「翻译图片识别」模型。
+ *
+ * Index-Translate 的 `/v1/models` 可能把视觉能力标成 false，但该系列实测支持图片输入；
+ * 运行时的翻译转写也会强制按视觉请求，因此候选过滤必须与此处保持一致。
+ * 此豁免只用于翻译图片识别，不改变通用辅助视觉模型的严格过滤。
+ */
+internal val AgentModelOptionUi.supportsTranslationImageRecognition: Boolean
+    get() {
+        if (supportsVision) return true
+        if (providerSourceType == ProviderSourceTypes.INDEX_TRANSLATE) return true
+        val normalizedModelId = modelId.lowercase()
+            .replace("-", "")
+            .replace("_", "")
+        return "indextranslate" in normalizedModelId
+    }
 
 @Immutable
 internal data class AgentContextUsageUi(
@@ -70,6 +89,7 @@ internal object AgentModelPickerProjector {
         selectedModelId: String?,
         includeSpeechModels: Boolean = false,
         speechOnly: Boolean = false,
+        includeKeylessSources: Boolean = false,
     ): AgentModelPickerUiState {
         val enabledProviders = providers
             .asSequence()
@@ -85,7 +105,7 @@ internal object AgentModelPickerProjector {
         }
         val groups = enabledProviders
             .asSequence()
-            .filter { it.apiKey.isNotBlank() }
+            .filter { it.apiKey.isNotBlank() || (includeKeylessSources && it.isKeylessSource()) }
             .filter { includeSpeechModels || speechOnly || !SpeechSynthesisModels.isSpeechOnlyProvider(it) }
             .mapNotNull { provider ->
                 val sourceType = ProviderSourceRegistry.resolve(provider)
@@ -111,12 +131,23 @@ internal object AgentModelPickerProjector {
     }
 
 
+    /**
+     * 不需要 API Key 就能调用的来源。
+     *
+     * 目前只有 B 站 Index-Translate 公共端点；只在翻译模型选择器里放行，
+     * 其余选择器仍要求填 Key，避免主模型误选一个不支持工具调用的端点。
+     */
+    private fun ProviderSetting.isKeylessSource(): Boolean =
+        ProviderSourceRegistry.resolve(this) == ProviderSourceTypes.INDEX_TRANSLATE
+
     private fun listedModels(provider: ProviderSetting, includeSpeechModels: Boolean, speechOnly: Boolean): List<Model> {
         val seen = HashSet<String>()
         return SpeechSynthesisModels.mergeCatalog(provider).filter { model ->
             if (!model.isEnabled) return@filter false
             if (speechOnly && !SpeechSynthesisModels.isReadAloudModel(model, provider)) return@filter false
-            if (!includeSpeechModels && model.supportsSpeechSynthesis) return@filter false
+            // 语音合成模型只在朗读类选择器里出现；其余场景只列对话 / 生图 / 生视频。
+            if (model.supportsSpeechSynthesis && !includeSpeechModels && !speechOnly) return@filter false
+            if (!model.isSceneSelectable) return@filter false
             seen.add(model.modelId.lowercase())
         }
     }
@@ -131,6 +162,7 @@ internal object AgentModelPickerProjector {
             displayName = model.displayName.ifBlank { model.modelId },
             contextWindow = model.effectiveContextWindow,
             preferredReasoningEffort = model.preferredReasoningEffort,
+            supportsChatTurn = model.supportsChatTurn,
             gptSpeedSupported = io.github.mangi.eta.data.model.supportsGptSpeedBinding(this, model),
             supportsVision = model.supportsVision,
             supportsImageGeneration = model.supportsImageGeneration,

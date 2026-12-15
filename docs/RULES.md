@@ -66,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File tools\fetch-maven-sources.ps1 -Refresh
 
 ## 2. 设计护栏
 
-R1–R6 由 `DesignSystemRulesTest` 执法；规则变更先改测试，再改本文。
+R1–R8 由 `DesignSystemRulesTest` 执法；规则变更先改测试，再改本文。
 
 | 规则 | 硬规矩 |
 | --- | --- |
@@ -76,6 +76,8 @@ R1–R6 由 `DesignSystemRulesTest` 执法；规则变更先改测试，再改�
 | R4 | 进度/加载指示器必须走 `EtaLoadingSlot` / `EtaProgressBar`，业务文件禁止直接实例化任何指示器 |
 | R5 | Tooltip 单源：`TooltipBox` / `PlainTooltip` / `RichTooltip` / `rememberTooltipState` 只允许在 `EtaTooltips` 实现内部调用 |
 | R6 | 空态卡片包裹：`ListEmptyState` 禁止裸用，必须包在 `EtaSegmentedItemContainer` 里（细则 §2.14） |
+| R7 | 行首图标一致性：同一 `settingsGroup` 内必须全有或全无（细则 §2.15） |
+| R8 | 设置行图标单源：主页与设置搜索索引只能引用 `SettingsIcons.of(key)`，禁止直写 `Icons.*`（细则 §2.15） |
 
 ### 2.1 状态色
 
@@ -171,6 +173,86 @@ R1–R6 由 `DesignSystemRulesTest` 执法；规则变更先改测试，再改�
 
 R6（`ListEmptyState` 必须在分段卡片内）由 `DesignSystemRulesTest` 执法；「是否整页零态」的判据与 `EtaStatusPage` 选型靠评审自查（同 §2.6）。引导 / 占位形态不属于「无条目空态」，不在本条射程：聊天主页空态（Hero 标语 + M3E 色块建议网格）、终端引导态（带动作按钮）、VirtualDisplay 占位态（loading 语义）。
 
+### 2.15 行首图标
+
+行首图标的唯一职责是**路标**：让用户不读标题也能认出「这行是哪个类别 / 哪个实体」。它不承担装饰，也不表达开关状态；一组的图标一旦退化成近义符号的重复，就整组去掉。
+
+**整组都加**（命中任一条即成立）：
+
+1. 导航入口组：每行进入不同的子页（设置主页 LLM 提供商 / 上下文压缩 / 工具能力 / 通用…）。
+2. 实体或参数选择器：模型、来源、后端、职责、档位、思考强度——行之间有明确维度差异，图标直接对应维度。
+3. 同组混排了不同类型的行（下拉选择 / 开关 / 时效动作）：图标提前暴露「这行是选还是开」。
+4. 页面偏目录性质、语义跨度大（系统助手接管、关于页）。
+
+**整组都不加**（命中任一条即成立）：
+
+1. 语义同质的批量布尔开关（一排震动 / 提示开关）：会变成一排近义符号，只剩噪音。
+2. 标题已自解释、每行只有一个维度的参数设置（向量维度、超时、自动更新间隔）。
+3. 表单字段（名称 / 主机 / 端口 / 令牌）：字段名本身就是标签。
+4. 内容列表（会话、文件、设备、搜索结果）：前导位属于头像 / 文件类型 / 缩略图。
+
+**铁律**：
+
+1. **同组全有或全无**：一个 `settingsGroup` 内不允许「两行有、一行没有」。R7 执法；`EtaSegmentedColumn` 的 item 层因混有空态、编辑器与展开子项，不机械执法，靠评审。
+2. **子项不加**：展开后的子设置、`dense` 行不加图标，层级由缩进表达；父行已有图标时尤其不能补，否则父子读起来像兄弟。
+3. **前导位被占用的行不加**：`EtaSegmentedCheckboxRow` / `EtaSegmentedRadioRow` 的前导槽是勾选框 / 单选圈，没有第二个位置放图标（`DataBackupScreen` 的勾选组即因此整组无图标）。
+4. **状态位不算类别图标**：`EtaLoadingSlot`、成功 / 失败 `Icon` 挂在 `leading` 上只表达「进行中 / 成功 / 失败」，不参与「本组要不要图标」的判断；反过来也不能因为某行有状态图标就给整组补类别图标。
+5. **图标必须可区分**：找不到几个互不重复、互不歧义的图标（例如渐进加载的「按工具 / 按组 / 关闭」三档）就整组不用，禁止硬配近义图标凑数。
+6. **同页不同行尽量不共用同一图标**：同一页面（同一 Composable 屏幕）内，语义不同的两行不要共用同一图标——用户会把它们当成同一类；语义本来就相同的行共用反而正确（决策模型总开关与升级开关同为 `Psychology`）。改图标时先通读本页图标清单再定，不要只看本行。允许的例外：空态页复用该页行首图标（§2.14 已定）；同一行的不同状态分支（多选态 / 普通态）共用；同一实体在列表行与详情页各出现一次；图标池确实没有第二个贴切表达（如「模型」只有 `Memory` 一个合适语义）。本条无测试执法（判据含语义且允许特例），用「同文件内图标名重复」做初筛即可。
+
+**实现要点**：
+
+- 图标统一走 `PreferenceIcon(icon, enabled = …)`（24dp 官方几何、`onSurfaceVariant` 着色、禁用态 38%、宽屏选中行吃 `LocalEtaSegmentedRowContentColor`）；破坏性行走 `PreferenceIcon(destructive = true)`。
+- `EtaSegmentedDropdownRow` / `SwitchPref` 用 `icon = …` 参数，`EtaClickableRow` / `EtaSwitchRow` 用 `leading = { PreferenceIcon(…) }`；位置由分段行的 `leadingContent` 槽与官方 `ItemBetweenSpace` 决定，**不要再包 `padding`**。行组件内部已走 `PreferenceIcon`，调用方不要另传 tint。
+- 图标名先取证再写：material3 的自动镜像集是 `Icons.AutoMirrored.Rounded.*`（如 `Sort`、`ReceiptLong`、`Assignment`、`MenuOpen`），其余仍是 `Icons.Rounded.*`；1.7.8 里部分图标（如 `UnfoldLess`）没有 AutoMirrored 变体。
+- **图标单源：`SettingsIcons.of(key)`**（`ui/SettingsIcons.kt`）。设置主页每行、设置搜索索引的 `SettingsEntry.icon`、以及仍自带图标的偏好 wrapper（`LanguagePreference` / `TrashRetentionPreference` / `SettingsProviderEntry` / `ToolReviewModeRow` / `ToolReviewEngineRow`）都从这张表取，改图标只改一处。新增设置项的顺序：`SettingsKeys` 登记常量 → `SettingsIcons` 登记图标 → 索引加一条 → 主页加一行。R8 禁止索引与主页再直接写 `Icons.*`（曾因两份定义漂移 5 次，其中两处在 wrapper 内部，人工核对抓不到）。
+- 仍双写的只有 `title`（两处取同一个 `R.string`，语义天然一致）、`group` 与显隐门控——改门控时两边都要动，否则搜索能命中一个实际渲染不出来的行。
+
+**配色（唯一出处）**：
+
+1. **行首类别图标一律 `PreferenceIcon`**：正常 `onSurfaceVariant`、禁用 `onSurface × 0.38`、破坏性 `error`。**禁止在行首槽写 `tint = …`**——硬编码 tint 会绕开官方禁用档，出现「标题/摘要已置灰、图标仍全亮」的脱节（历史问题：硬编码 `primary` 的组图标在开关关掉后仍亮）。
+2. 裸 `Icon(...)` 不带 tint 也不行：它吃 `LocalContentColor`（`onSurface`），比同一页用 `PreferenceIcon` 的行（`onSurfaceVariant`）亮一档，同组会明显分层。
+3. **只有「状态位」才允许显式着色**，且必须取 §2.1 的语义角色：进行中 / 已启用 → `primary`；成功 / 在线 → `etaConnectedColor()`；警告 → `tertiary`；失败 / 需要授权 → `error`。不得写字面量色（R1 执法）。
+4. 「添加 / 新建」这类动作强调行可用 `primary`；**纯信息展示行必须中性**，不得用 `primary` 抢强调。
+5. 头像、服务商 logo、连接状态点不走 `PreferenceIcon`（由各自组件负责配色），它们不算类别图标。
+
+**特例（已在代码里注明理由，评审不再单独讨论）**：`SubAgentSettingsScreen` 的会话委派组（通知 / 提示项与带说明注释「自动委派是属性开关，不是条目类别」的开关混排）；`AppearanceSettingsScreen` 展开项下的子开关。
+
+### 2.16 行内副标题：能省则省，详情进选项
+
+列表行的副标题（官方 `List item` 的 supporting text，含设置行与选择行）是**可选项**，默认目标是最少、最短：用户在行内一眼看懂「现在是什么」，具体解释展开菜单再看。
+
+1. **默认不写**：标题 + 行尾当前值已经说清时不传 `summary`。下拉行、开关行、点击行同等对待；宁可没有副标题，也不要补一句复述标题的话。
+2. **要写就一句**：只写当前状态的一句话，用日常语言；不写实现细节、不写背景知识、不写「为什么」。能少写就少写，别把行内当说明文档。
+3. **详情进选项**：各档差异走 `itemSummaries`，只出现在菜单项第二行（`EtaRows.kt` 走官方 `SelectableDropdownMenuItem.supportingText` 槽），**不复制到行内**。样板：`AppearanceSettingsScreen` 回答后收起、`MobileActionsSettingsScreen` / `MediaIndexSettingsScreen` 推理后端、`DecisionModelSettingsScreen` 升级置信度——行内无副标题，菜单里各档一句。
+4. **禁止拼盘**：不得把多个档位的说明拼成一段静态 `summary`（旧版「普通档……；激进档……；不折叠则……」与此前把全部接口写进一行的写法都属违规）。
+5. **整体性短句可以留**：与档位无关的边界信息压成一句时可留在行内（例：`ContextCompressionDialogs` 的「仅用于摘要；Anthropic / Codex 不受影响」）。
+6. **运行态提示优先**：回退 / 失败这类事实只写一句，并且替换而不是拼接档位说明（例：`MediaIndexSettingsScreen` 的「当前生效：CPU（初始化失败已回退）」）。
+7. **开关行**：副标题只讲当前状态（或用 `SwitchPref` 的 `summaryOff`），不写「开启后……；关闭后……」。
+8. **不重复选项标签**：标签已写「只看当前输入」，副标题就不要再解释「0 表示只看当前输入」。
+9. **空串等同没有副标题**：禁止用 `summary = ""` 占位。行组件按 `isNullOrBlank()` 归一（`EtaSwitchRow`、`EtaClickableRow`、`EtaSegmentedDropdownRow`、`EtaSegmentedCheckboxRow`、`EtaSegmentedRadioRow`、`M3PreferenceRow`），因为空 `Text` 仍占一行，会把「无副标题」的行撑成双行文字高度。布局回归见 `EtaSwitchRowSummaryTest`。
+
+本条无测试执法，靠评审自查（同 §2.6；第 9 条由 `EtaSwitchRowSummaryTest` 兜底）。
+
+### 2.17 组合期状态捕获：槽位现读，`::localFun` 别读捕获值
+
+面板/页面的 `actions`、`bottomBar` 等槽位**只在自身读到状态时才会重组**；Compose 还会把本地函数的引用（`::fun`）连同其捕获的普通值一起记住。
+
+1. **派生值进槽位要现读**：`enabled`、随输入变化的文案等，必须在槽位内部现读 `State`（`State.value` / `derivedStateOf.value`），不得把页面外层算好的 `Boolean` / `String` 捕获进去——否则槽位不订阅输入状态，按钮会停在首次组合的禁用态。
+2. **`::localFun` 会冻结捕获的普通值**：在 `@Composable` 内定义的本地函数被当作 `::fun` 传给 `onClick` 等回调时，函数体里读到的捕获 `Boolean` / `String` 是首次组合的值；如须在函数体内做「能否保存」这类判断，必须现读 `State`（委托读取或 `state.value`）。
+3. 样板：`AssistantEditScreen` 的 `dirtyDraft`（`derivedStateOf`）+ 槽位/`save()` 现读；回归见 `AssistantEditSaveTest`（issue #4）。外层算好的派生值若用**内联 lambda** 捕获则不受影响，问题只出在 `::localFun` 上。
+
+### 2.18 多选态行尾与行内动作
+
+同一选择组进入多选态后，行只承担勾选与必要的信息展示：
+
+1. **导航箭头必须消失**：不得保留暗示「进入详情 / 编辑」的 chevron。`EtaClickableRow` 的 `showChevron` 默认是 `true`，即使 `endActions` 已换成 `Checkbox` 也仍会追加箭头；多选态必须显式传 `showChevron = false` 或 `showChevron = !selectionMode`。
+2. **单条日常操作必须让位**：编辑、删除、播放、菜单、开关、置顶 / 恢复等操作由批量操作栏或勾选动作承接，不得与选择控件同时出现；连接状态点等非必要行尾标记同样隐藏，避免挤占标题与摘要。
+3. **有效例外可保留**：多选态仍服务于当前列表操作的控件不属残留，例如用于展开 / 收起成员的分组箭头；不属于本次选择范围的其他设置组、页面级入口也不必禁用或隐藏。
+4. 选择控件的位置遵循各列表既有形态：放在行尾时，行尾只保留勾选控件；放在行首时，行尾不再补导航或单条动作。
+
+通用语义靠评审；远程智能体页的 `showChevron` 漏传由 `test_manage_pages_multiselect_contract.py` 结构测试兜底。
+
 ## 3. 行为红线
 
 ### 3.1 内置助手
@@ -192,7 +274,7 @@ R6（`ListEmptyState` 必须在分段卡片内）由 `DesignSystemRulesTest` 执
 - 容器固定为 miuix `NavDisplay` + `NavBackStack`（`AppRoute : NavKey`）；**不得再引入 `androidx.navigation`**。
 - 被覆盖条目仅在 1 层内保持组合（`opaqueDepth = 1`）。
 - 一次性副作用不得挂在 entry：回到窗口内时 `LaunchedEffect(Unit)` 会重跑。
-- **整屏子页必须做成路由**：静态内容（无表单草稿、owner 票据等不可序列化状态）禁止用 `EtaPageSurface` 或页内布尔开关承载；`EtaPageSurface` 只留给状态无法序列化进路由的编辑器。新增路由按既有五处登记（`AppRoute` 声明、`AgentAppRoot` entry、`AgentNavigator` 显式表、`AgentAppShell` titleForRoute、`FrameDiagnosticRoute`），由 `test_app_route_entry_parity_contract.py` 防漏登。
+- **整屏子页必须做成路由**：静态内容（无表单草稿、owner 票据等不可序列化状态）禁止用 `EtaPageSurface` 或页内布尔开关承载；`EtaPageSurface` 只留给状态无法序列化进路由的编辑器。新增路由按既有五处登记（`AppRoute` 声明、`AgentAppRoot` 的 `entry<AppRoute.X>`、`AgentNavigator` 的 `appRouteTypes` 表、`AgentAppShell` 的 `titleForRoute`、`FrameDiagnosticRoute.kt` 的 `frameDiagnosticPage()`）。前三处由 `test_app_route_entry_parity_contract.py` 校验（需本地运行）；后两处是穷尽 `when`，漏登记由编译器报错。
 - **确实不能路由的页内子页（如浏览器设置与浏览器共用 `BrowserTabPool`），手补转场必须逐项对齐 NavDisplay 程序化转场**，缺任何一项就是可感知的「页内侧滑感」：
   1. 位移与进度统一 `tween(EtaMotion.NavigationFallbackDurationMillis, NavProgrammaticEasing)`；禁止 M3E Spatial 弹簧（自带过冲、时长不定）。
   2. **顶页全程不透明**：给顶页加 fadeIn / fadeOut 会在运动中透出底页。
@@ -208,6 +290,13 @@ R6（`ListEmptyState` 必须在分段卡片内）由 `DesignSystemRulesTest` 执
 - 方向参数必须在 builder 外读成普通值再传入（builder 内读 State 会破坏快照一致性）。
 - Home 页固定 `swipeDismiss = None`。
 - 外观设置里的 `appearance_swipe_back_enabled` 开关走 DataStore，不得被 API 版本门槛包住（低版本也要能关）。
+
+### 3.3.2 底部面板与返回键
+
+- **全仓 `ModalBottomSheet` 一律经 `EtaModalBottomSheet`（`ui/adaptive`）打开**，调用点不得直接用 material3 `ModalBottomSheet`；由 `test_bottom_sheet_back_contract.py` 把关。
+- 原因（material3 1.5.0-alpha29 / activity 1.13.0 / navigationevent 1.1.2 / miuix-nav 0.9.4，均按 AAR `javap` 核对）：面板由 `ModalBottomSheetDialogWrapper`（继承 `ComponentDialog`）以独立窗口承载，`cancel()` 被重写为空；返回键靠内部 `PredictiveBackHandler`，它读 `LocalNavigationEventDispatcherOwner`。miuix `NavDisplay` 为每个 entry **显式**提供该 Local，对话框内容是以调用方 `CompositionContext` 建的子组合，会继承这个显式值，处理者就注册到 entry 上；系统返回只投给顶层对话框窗口，那里没有处理者，于是完全无响应。
+- 外壳因此在 content 内用 `LocalView.current.findViewTreeNavigationEventDispatcherOwner()` 取回对话框自己的分发器，`CompositionLocalProvider` 重绑后自带 `NavigationBackHandler`（先 `sheetState.hide()`，再**无条件** `onDismissRequest()`）。M3 内置处理在 content 外层，重绑影响不到它，这一层不能省。
+- 面板内有子状态（如原位删除确认）时用 `canDismissOnBack = { ... }` 直接拦住返回；不要「先 hide 再让宿主守卫拒绝」——那会留下已隐藏却未卸载、吞触摸的空窗口。
 
 ### 3.4 胶囊动画与窗口
 

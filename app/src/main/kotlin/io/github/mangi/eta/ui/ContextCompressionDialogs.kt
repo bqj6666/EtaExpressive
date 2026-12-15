@@ -49,9 +49,14 @@ internal fun CompressionEndpointPreference(
     // 与兄弟界面（外观设置等）一致的下拉交互：点击行弹出锚定菜单二选一，选中项带 Check。
     EtaSegmentedDropdownRow(
         title = stringResource(R.string.ui_compress_request_api),
-        summary = stringResource(R.string.ui_compress_endpoint_description),
+        // 行内只留一句全局边界（仅用于摘要、Anthropic/Codex 不受影响），接口差异放进菜单。
+        summary = stringResource(R.string.ui_compress_endpoint_note),
         icon = Icons.Rounded.Api,
         items = listOf("Chat Completions API", "Responses API"),
+        itemSummaries = listOf(
+            stringResource(R.string.ui_compress_endpoint_chat_summary),
+            stringResource(R.string.ui_compress_endpoint_responses_summary),
+        ),
         selectedIndex = index,
         onItemSelected = { selectedIndex ->
             onSelect(
@@ -206,10 +211,17 @@ internal suspend fun buildCompressModelPickerState(
     selectedModelId: String?,
 ): AgentModelPickerUiState {
     val providers = runCatching { ProviderRepository.allProviders() }.getOrNull() ?: emptyList()
-    return AgentModelPickerProjector.project(
+    val projected = AgentModelPickerProjector.project(
         providers = providers,
         selectedProviderId = selectedProviderId,
         selectedModelId = selectedModelId,
+    )
+    // 压缩只会走文本对话，生图 / 生视频 / 语音合成等场景模型不能当压缩模型。
+    return projected.copy(
+        providerGroups = projected.providerGroups.map { group ->
+            group.copy(models = group.models.filter { it.supportsChatTurn })
+        }.filter { it.models.isNotEmpty() },
+        selectedModel = projected.selectedModel?.takeIf { it.supportsChatTurn },
     )
 }
 
