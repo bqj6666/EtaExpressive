@@ -368,14 +368,22 @@ private fun ModelEditPage(
                 item {
                 EtaSwitchRow(
                     checked = reasoningAutoTiers,
-                    onCheckedChange = { reasoningAutoTiers = it },
+                    onCheckedChange = { checked ->
+                        // 自动模式下直接操作本开关：顺带进入手动覆盖模式，
+                        // 不必先去关掉再打开「支持推理」才能勾选档位。
+                        if (!reasoningOverrideActive) {
+                            reasoningOverrideActive = true
+                            reasoningEnabled = true
+                        }
+                        reasoningAutoTiers = checked
+                    },
                     title = stringResource(R.string.provider_reasoning_auto_tiers),
                     summary = stringResource(
                         if (reasoningAutoTiers) R.string.provider_reasoning_auto_tiers_on
                         else R.string.provider_reasoning_auto_tiers_off
                     ),
-                    // 自动模式（未手动覆盖）下也显示该行，只是禁用——让入口位置稳定可预期。
-                    enabled = !busy && reasoningOverrideActive && reasoningEnabled,
+                    // 自动模式下默认仍为开启；仅当「支持推理」关闭时不可操作。
+                    enabled = !busy && reasoningEnabled,
                 )
                 }
                 if (reasoningOverrideActive && reasoningEnabled && !reasoningAutoTiers) {
