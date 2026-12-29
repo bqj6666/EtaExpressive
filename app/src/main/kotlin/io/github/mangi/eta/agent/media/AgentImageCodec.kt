@@ -261,35 +261,43 @@ internal object AgentImageCodec {
         resolver: android.content.ContentResolver,
         uri: Uri,
         source: String,
-    ): AgentModelClient.ModelImage? = transcodeOversizedWithOpener(source) { decode ->
-        runCatching {
-            resolver.openInputStream(uri)?.use(decode)
-        }.getOrNull()
-            ?: runCatching {
+    ): AgentModelClient.ModelImage? = transcodeOversizedBitmap(source) { options ->
+        fun decodeFromAvailableStream(): Bitmap? {
+            runCatching {
+                resolver.openInputStream(uri)?.use { return BitmapFactory.decodeStream(it, null, options) }
+            }
+            runCatching {
                 resolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.use { descriptor ->
-                    descriptor.createInputStream().use(decode)
+                    descriptor.createInputStream().use {
+                        return BitmapFactory.decodeStream(it, null, options)
+                    }
                 }
-            }.getOrNull()
-            ?: runCatching {
+            }
+            runCatching {
                 resolver.openFileDescriptor(uri, "r")?.use { descriptor ->
-                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use(decode)
+                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                        return BitmapFactory.decodeStream(it, null, options)
+                    }
                 }
-            }.getOrNull()
+            }
+            return null
+        }
+        decodeFromAvailableStream()
     }
 
     private fun transcodeOversizedStream(
         source: String,
         openStream: () -> java.io.InputStream?,
-    ): AgentModelClient.ModelImage? = transcodeOversizedWithOpener(source) { decode ->
-        runCatching { openStream()?.use(decode) }.getOrNull()
+    ): AgentModelClient.ModelImage? = transcodeOversizedBitmap(source) { options ->
+        runCatching { openStream()?.use { BitmapFactory.decodeStream(it, null, options) } }.getOrNull()
     }
 
-    private fun <T> transcodeOversizedWithOpener(
+    private fun transcodeOversizedBitmap(
         source: String,
-        withInputStream: ((java.io.InputStream) -> T?) -> T?,
+        decodeWithOptions: (BitmapFactory.Options) -> Bitmap?,
     ): AgentModelClient.ModelImage? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        withInputStream { BitmapFactory.decodeStream(it, null, bounds) }
+        decodeWithOptions(bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
         val maxEdge = 4_096
         var sample = 1
@@ -301,8 +309,7 @@ internal object AgentImageCodec {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val bitmap = withInputStream { BitmapFactory.decodeStream(it, null, options) }
-            ?: return@runCatching null
+        val bitmap = decodeWithOptions(options) ?: return@runCatching null
         try {
             val qualities = intArrayOf(92, 84, 72)
             for (quality in qualities) {
