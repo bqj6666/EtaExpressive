@@ -1,6 +1,16 @@
 package io.github.mangi.eta.ui.components
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -39,14 +49,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text as M3Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.mangi.eta.ui.adaptive.EtaDialog
 import io.github.mangi.eta.ui.adaptive.EtaDialogActions
 import io.github.mangi.eta.ui.adaptive.EtaMenuGroup
@@ -78,10 +93,111 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.ui.window.PopupPositionProvider
 import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 
 internal val ChatInputPopupMargin = 8.dp
 /** 主页 / 侧边栏按钮统一档：官方 Small 图标按钮容器（40dp），尺寸只引用 IconButtonDefaults 令牌。 */
 internal val ChatInputActionSize = IconButtonDefaults.smallContainerSize().height
+
+private const val CAMERA_CAPTURE_PREFS = "eta_camera_capture_pending"
+private const val KEY_CAMERA_OUTPUT_PATH = "output_path"
+private const val KEY_CAMERA_LAUNCH_ELAPSED_MS = "launch_elapsed_ms"
+private const val KEY_CAMERA_PREMATURE_CANCEL = "premature_cancel"
+private const val KEY_CAMERA_PAUSE_SEEN = "pause_seen"
+private const val PREMATURE_CAMERA_CANCEL_WINDOW_MS = 1_500L
+
+internal data class PendingCameraCapture(
+    val path: String,
+    val launchedAtElapsedMs: Long,
+    val prematureCancelPending: Boolean = false,
+    val pauseSeen: Boolean = false,
+)
+
+/** 构造相机拍照 Intent：显式附带 ClipData 与读写 URI 授权，兼容多任务/跳板及各类 OEM 相机。 */
+internal fun buildTakePictureIntent(outputUri: Uri): Intent =
+    Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+        putExtra(MediaStore.EXTRA_OUTPUT, outputUri)
+        clipData = ClipData.newRawUri("", outputUri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
+
+internal fun savePendingCameraCapture(context: Context, capture: PendingCameraCapture) {
+    context.applicationContext.getSharedPreferences(CAMERA_CAPTURE_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_CAMERA_OUTPUT_PATH, capture.path)
+        .putLong(KEY_CAMERA_LAUNCH_ELAPSED_MS, capture.launchedAtElapsedMs)
+        .putBoolean(KEY_CAMERA_PREMATURE_CANCEL, capture.prematureCancelPending)
+        .putBoolean(KEY_CAMERA_PAUSE_SEEN, capture.pauseSeen)
+        .apply()
+}
+
+internal fun readPendingCameraCapture(context: Context): PendingCameraCapture? {
+    val prefs = context.applicationContext.getSharedPreferences(CAMERA_CAPTURE_PREFS, Context.MODE_PRIVATE)
+    val path = prefs.getString(KEY_CAMERA_OUTPUT_PATH, null)?.takeIf { it.isNotBlank() } ?: return null
+    return PendingCameraCapture(
+        path = path,
+        launchedAtElapsedMs = prefs.getLong(KEY_CAMERA_LAUNCH_ELAPSED_MS, 0L),
+        prematureCancelPending = prefs.getBoolean(KEY_CAMERA_PREMATURE_CANCEL, false),
+        pauseSeen = prefs.getBoolean(KEY_CAMERA_PAUSE_SEEN, false),
+    )
+}
+
+internal fun clearPendingCameraCapture(context: Context) {
+    context.applicationContext.getSharedPreferences(CAMERA_CAPTURE_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .clear()
+        .apply()
+}
+
+internal fun hasDecodableImageFile(file: File): Boolean {
+    if (!file.isFile || file.length() <= 0L) return false
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    return bounds.outWidth > 0 && bounds.outHeight > 0
+}
+
+private fun fileProviderUriOrPath(context: Context, file: File): String =
+    runCatching {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file).toString()
+    }.getOrElse { file.absolutePath }
+
+internal fun resolveCapturedPhotoReference(
+    context: Context,
+    output: File?,
+    resultCode: Int,
+    data: Intent?,
+): String? {
+    if (output != null && hasDecodableImageFile(output)) {
+        return fileProviderUriOrPath(context, output)
+    }
+    if (resultCode != Activity.RESULT_OK) return null
+    data?.data?.let { returnedUri ->
+        return returnedUri.toString()
+    }
+    @Suppress("DEPRECATION")
+    val thumbnail = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        data?.getParcelableExtra("data", Bitmap::class.java)
+    } else {
+        data?.getParcelableExtra("data") as? Bitmap
+    }
+    if (thumbnail != null && !thumbnail.isRecycled && thumbnail.width > 0 && thumbnail.height > 0) {
+        val target = output ?: File(
+            File(context.cacheDir, "camera-captures").apply { mkdirs() },
+            "Eta-thumb-${UUID.randomUUID().toString().take(8)}.jpg",
+        )
+        target.parentFile?.mkdirs()
+        val saved = runCatching {
+            FileOutputStream(target).use { out ->
+                thumbnail.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+        }.getOrDefault(false)
+        if (saved && target.length() > 0L) {
+            return fileProviderUriOrPath(context, target)
+        }
+    }
+    return null
+}
 
 /** 附件动作集：系统选择器、相机拍照与绝对路径输入的统一入口，由 [rememberAgentAttachmentActions] 创建。 */
 internal class AgentAttachmentActions(
@@ -109,23 +225,97 @@ internal fun rememberAgentAttachmentActions(
     onPickerLaunch: (() -> Unit)? = null,
 ): AgentAttachmentActions {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnAttachImage by rememberUpdatedState(onAttachImage)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var showPathDialog by remember { mutableStateOf(false) }
     var pathInput by remember { mutableStateOf("") }
-    // 相机输出文件路径：拍照期间可能经历进程重建，用可保存的字符串持有，
-    // 结果回调时再按路径重建 FileProvider URI。
+    // 相机输出文件路径：同步写入 rememberSaveable 与 SharedPreferences，防止进程重建、
+    // 会话键切换或 singleTask 相机早退导致回调丢失输出路径。
     var cameraOutputPath by rememberSaveable { mutableStateOf<String?>(null) }
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture(),
-    ) { captured ->
-        val output = cameraOutputPath?.let(::File)
+    var lastRecoveredCameraPath by remember { mutableStateOf<String?>(null) }
+
+    fun recoverPendingPhotoOnResume() {
+        val pending = readPendingCameraCapture(context) ?: return
+        val elapsed = SystemClock.elapsedRealtime() - pending.launchedAtElapsedMs
+        if (!pending.pauseSeen && elapsed < PREMATURE_CAMERA_CANCEL_WINDOW_MS) return
+        val output = File(pending.path)
+        clearPendingCameraCapture(context)
         cameraOutputPath = null
-        if (captured && output != null) {
-            onAttachImage(
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output)
-                    .toString()
-            )
+        if (hasDecodableImageFile(output)) {
+            lastRecoveredCameraPath = pending.path
+            latestOnAttachImage(fileProviderUriOrPath(context, output))
         } else {
+            output.delete()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    readPendingCameraCapture(context)?.let { pending ->
+                        if (!pending.pauseSeen) {
+                            savePendingCameraCapture(context, pending.copy(pauseSeen = true))
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    // 延后到消息队列末尾再查：正常流程里 ActivityResult 会先一步消费并清空
+                    // pending，这里只接管进程重建/早退取消未能触发正常回调的遗留照片。
+                    mainHandler.post { recoverPendingPhotoOnResume() }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val pending = readPendingCameraCapture(context)
+        val outputPath = cameraOutputPath ?: pending?.path
+        if (lastRecoveredCameraPath != null && (outputPath == null || outputPath == lastRecoveredCameraPath)) {
+            cameraOutputPath = null
+            lastRecoveredCameraPath = null
+            clearPendingCameraCapture(context)
+            return@rememberLauncherForActivityResult
+        }
+        lastRecoveredCameraPath = null
+        val output = outputPath?.let(::File)
+        val resolved = resolveCapturedPhotoReference(
+            context = context,
+            output = output,
+            resultCode = result.resultCode,
+            data = result.data,
+        )
+        if (resolved != null) {
+            cameraOutputPath = null
+            clearPendingCameraCapture(context)
+            if (output != null && resolved != output.absolutePath && !resolved.contains(output.name)) {
+                output.delete()
+            }
+            latestOnAttachImage(resolved)
+        } else if (result.resultCode != Activity.RESULT_OK &&
+            pending != null &&
+            (SystemClock.elapsedRealtime() - pending.launchedAtElapsedMs) < PREMATURE_CAMERA_CANCEL_WINDOW_MS
+        ) {
+            // 部分 OEM 相机（如 singleTask 模式）拉起瞬间系统会先派发一次 RESULT_CANCELED；
+            // 暂保留输出文件，等用户拍完返回界面 ON_RESUME 时再检查是否已落盘成图。
+            savePendingCameraCapture(context, pending.copy(prematureCancelPending = true))
+        } else {
+            cameraOutputPath = null
+            clearPendingCameraCapture(context)
             output?.delete()
+            if (result.resultCode == Activity.RESULT_OK) {
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.state_ui_unable_to_read_this_image_please_try_again_or_us_d94978),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
     }
     val photoPicker = rememberLauncherForActivityResult(
@@ -206,14 +396,27 @@ internal fun rememberAgentAttachmentActions(
         takePhoto = {
             onPickerLaunch?.invoke()
             val directory = File(context.cacheDir, "camera-captures").apply { mkdirs() }
-            val output = File(directory, chatImageFileName("image/jpeg"))
+            val stamp = chatImageFileName("image/jpeg").substringBeforeLast('.')
+            val output = File(directory, "$stamp-${UUID.randomUUID().toString().take(8)}.jpg")
+            lastRecoveredCameraPath = null
             cameraOutputPath = output.absolutePath
+            savePendingCameraCapture(
+                context = context,
+                capture = PendingCameraCapture(
+                    path = output.absolutePath,
+                    launchedAtElapsedMs = SystemClock.elapsedRealtime(),
+                ),
+            )
             runCatching {
-                cameraLauncher.launch(
-                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output)
+                val outputUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    output,
                 )
+                cameraLauncher.launch(buildTakePictureIntent(outputUri))
             }.onFailure {
                 cameraOutputPath = null
+                clearPendingCameraCapture(context)
                 output.delete()
                 Toast.makeText(
                     context,

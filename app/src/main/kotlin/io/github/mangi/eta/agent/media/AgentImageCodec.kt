@@ -189,16 +189,14 @@ internal object AgentImageCodec {
             if (uri.scheme == "file") {
                 val file = uri.path?.let(::File)
                 return file?.takeIf(File::isFile)?.let { candidate ->
-                    runCatching {
-                        fromBytes(candidate.readBytesLimited(), source)
-                    }.getOrNull()
+                    readLocalFile(candidate, source)
                 }
             }
 
             runCatching {
                 val file = File(trimmed)
                 if (file.isFile) {
-                    return fromBytes(file.readBytesLimited(), source)
+                    return readLocalFile(file, source)
                 }
             }
         }
@@ -210,9 +208,18 @@ internal object AgentImageCodec {
         }.getOrNull()
     }
 
+    private fun readLocalFile(file: File, source: String): AgentModelClient.ModelImage? {
+        if (!file.isFile || file.length() <= 0L) return null
+        if (file.length() <= MAX_AGENT_IMAGE_BYTES.toLong()) {
+            return runCatching { fromBytes(file.readBytesLimited(), source) }.getOrNull()
+        }
+        return transcodeOversizedStream(source) { file.inputStream() }
+    }
+
     /**
-     * 部分 ROM 的 Photo Picker 只实现 typed asset 或文件描述符读取。
-     * 依次尝试标准流、typed asset 和文件描述符，避免选图成功后附件被静默丢弃。
+     * 部分 ROM 的 Photo Picker 只实现 typed asset 或文件描述符读取；
+     * 相机高像素直出图也可能超过 [MAX_AGENT_IMAGE_BYTES]，此时先按原样读取，
+     * 超限时改走预采样重编码兜底，避免直接丢弃照片。
      */
     private fun readContentUri(
         context: Context,
@@ -220,25 +227,98 @@ internal object AgentImageCodec {
         source: String,
     ): AgentModelClient.ModelImage? {
         val resolver = context.contentResolver
+        var sawOversized = false
+        fun readLimitedOrMark(stream: java.io.InputStream): ByteArray? = try {
+            stream.use { it.readBytesLimited() }
+        } catch (oversized: OversizedImageException) {
+            sawOversized = true
+            null
+        }
         val bytes = runCatching {
-            resolver.openInputStream(uri)?.use { it.readBytesLimited() }
+            resolver.openInputStream(uri)?.let(::readLimitedOrMark)
         }.getOrNull()?.takeIf(ByteArray::isNotEmpty)
             ?: runCatching {
                 resolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.use { descriptor ->
-                    descriptor.createInputStream().use { it.readBytesLimited() }
+                    readLimitedOrMark(descriptor.createInputStream())
                 }
             }.getOrNull()?.takeIf(ByteArray::isNotEmpty)
             ?: runCatching {
                 resolver.openFileDescriptor(uri, "r")?.let { descriptor ->
-                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.readBytesLimited() }
+                    readLimitedOrMark(ParcelFileDescriptor.AutoCloseInputStream(descriptor))
                 }
             }.getOrNull()?.takeIf(ByteArray::isNotEmpty)
-            ?: return null
-        val mimeHint = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
-        return runCatching {
-            fromBytes(bytes, source, mimeHint)
-        }.getOrNull()
+        if (bytes != null) {
+            val mimeHint = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
+            return runCatching {
+                fromBytes(bytes, source, mimeHint)
+            }.getOrNull()
+        }
+        if (!sawOversized) return null
+        return transcodeOversizedUri(resolver, uri, source)
     }
+
+    private fun transcodeOversizedUri(
+        resolver: android.content.ContentResolver,
+        uri: Uri,
+        source: String,
+    ): AgentModelClient.ModelImage? = transcodeOversizedWithOpener(source) { decode ->
+        runCatching {
+            resolver.openInputStream(uri)?.use(decode)
+        }.getOrNull()
+            ?: runCatching {
+                resolver.openTypedAssetFileDescriptor(uri, "image/*", null)?.use { descriptor ->
+                    descriptor.createInputStream().use(decode)
+                }
+            }.getOrNull()
+            ?: runCatching {
+                resolver.openFileDescriptor(uri, "r")?.use { descriptor ->
+                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use(decode)
+                }
+            }.getOrNull()
+    }
+
+    private fun transcodeOversizedStream(
+        source: String,
+        openStream: () -> java.io.InputStream?,
+    ): AgentModelClient.ModelImage? = transcodeOversizedWithOpener(source) { decode ->
+        runCatching { openStream()?.use(decode) }.getOrNull()
+    }
+
+    private fun <T> transcodeOversizedWithOpener(
+        source: String,
+        withInputStream: ((java.io.InputStream) -> T?) -> T?,
+    ): AgentModelClient.ModelImage? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        withInputStream { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        val maxEdge = 4_096
+        var sample = 1
+        val longest = maxOf(bounds.outWidth, bounds.outHeight)
+        while (longest / (sample * 2) >= maxEdge) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = withInputStream { BitmapFactory.decodeStream(it, null, options) }
+            ?: return@runCatching null
+        try {
+            val qualities = intArrayOf(92, 84, 72)
+            for (quality in qualities) {
+                val out = ByteArrayOutputStream()
+                if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                    val compressed = out.toByteArray()
+                    if (compressed.isNotEmpty() && compressed.size <= MAX_AGENT_IMAGE_BYTES) {
+                        return@runCatching fromBytes(compressed, source, "image/jpeg")
+                    }
+                }
+            }
+            null
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+    }.getOrNull()
 
     /**
      * 为跨进程请求解析图片。远程 URL 与已有 data URL 直接保留；本地 URI/路径只读取元数据，
@@ -320,8 +400,10 @@ internal object AgentImageCodec {
         )
     }.getOrNull()
 
+    private class OversizedImageException : IllegalArgumentException("图片数据超出大小上限")
+
     private fun File.readBytesLimited(): ByteArray {
-        require(length() <= MAX_AGENT_IMAGE_BYTES.toLong()) { "图片文件过大：${length()}" }
+        if (length() > MAX_AGENT_IMAGE_BYTES.toLong()) throw OversizedImageException()
         return readBytes()
     }
 
@@ -333,7 +415,7 @@ internal object AgentImageCodec {
             val read = read(buffer)
             if (read < 0) break
             total += read
-            require(total <= MAX_AGENT_IMAGE_BYTES) { "图片数据过大：$total" }
+            if (total > MAX_AGENT_IMAGE_BYTES) throw OversizedImageException()
             output.write(buffer, 0, read)
         }
         return output.toByteArray()

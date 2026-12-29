@@ -6455,8 +6455,13 @@ internal class AgentAppState(
                 widthPx = bounds?.first,
                 heightPx = bounds?.second,
             )
+            // 若拍照/选图期间经历进程重建，需等会话水合落定后再写入 pendingImages，
+            // 避免 hydrateConversations() 稍后回写 homeState 时把刚附上的图片冲掉。
+            conversationsHydratedSignal.await()
             withContext(Dispatchers.Main) {
-                updateCurrentConversation(homeState.copy(pendingImages = homeState.pendingImages + pending))
+                if (homeState.conversationContentLoaded) {
+                    updateCurrentConversation(homeState.copy(pendingImages = homeState.pendingImages + pending))
+                }
             }
         } finally {
             val selectedUri = Uri.parse(uri)

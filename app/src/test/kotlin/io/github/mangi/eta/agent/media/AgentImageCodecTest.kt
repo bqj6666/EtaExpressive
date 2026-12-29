@@ -357,6 +357,39 @@ class AgentImageCodecTest {
         }
     }
 
+    @Test
+    fun oversizedImageAttachmentFallsBackToSampledJpeg() {
+        val context = RuntimeEnvironment.getApplication()
+        // 构造大于 12MB 的超大 BMP/PNG 风格未压缩图案，验证 fromReference 会自动降采样重编码而不是直接返回 null。
+        val sourceFile = File(context.cacheDir, "oversized-camera-${System.nanoTime()}.png")
+        val bitmap = patternedBitmap(width = 2_400, height = 2_400)
+        FileOutputStream(sourceFile).use { output ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+        }
+        bitmap.recycle()
+        try {
+            // 若 Robolectric 的 PNG 压缩偏小，补写冗余尾部 PNG 字节确保超过 MAX_AGENT_IMAGE_BYTES 触发降采样路径
+            if (sourceFile.length() <= MAX_AGENT_IMAGE_BYTES) {
+                FileOutputStream(sourceFile, true).use { extra ->
+                    extra.write(ByteArray((MAX_AGENT_IMAGE_BYTES - sourceFile.length().toInt()) + 4096))
+                }
+            }
+            assertTrue(sourceFile.length() > MAX_AGENT_IMAGE_BYTES)
+
+            val attached = AgentImageCodec.fromReference(
+                context = context,
+                value = sourceFile.absolutePath,
+                source = "user_attach",
+            ) ?: error("超大照片应通过预采样重编码附着，而非返回 null")
+
+            assertEquals("image/jpeg", attached.mimeType)
+            assertTrue(attached.bytes in 1..MAX_AGENT_IMAGE_BYTES)
+            assertTrue((attached.width ?: 0) > 0 && (attached.height ?: 0) > 0)
+        } finally {
+            sourceFile.delete()
+        }
+    }
+
     private fun patternedBitmap(width: Int, height: Int): Bitmap =
         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
             val canvas = Canvas(bitmap)
