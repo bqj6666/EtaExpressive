@@ -27,8 +27,8 @@ public abstract class ComposeSemanticsAarTransform implements TransformAction<Tr
     private static final String DESC = "(L" + NODE + ";Ljava/util/List;Lkotlin/jvm/functions/Function1;Landroidx/collection/IntObjectMap;)Ljava/util/List;";
     private static final String BODY = "eta$sortByGeometryGroupings$body", BOUNDS = "eta$boundsInWindow";
     public static final String MARKER = "META-INF/eta-compose-semantics-cache.properties";
-    private static final byte[] MARK = ("scheme=4\nversion=" + VERSION + "\noriginalAarSha256=" + AAR_SHA
-            + "\noriginalClassesSha256=" + JAR_SHA + "\nreplacedGetterSites=7\ntransparencyWriteSites=5\nvisibleFocusSites=0\n").getBytes(StandardCharsets.UTF_8);
+    private static final byte[] MARK = ("scheme=5\nversion=" + VERSION + "\noriginalAarSha256=" + AAR_SHA
+            + "\noriginalClassesSha256=" + JAR_SHA + "\nreplacedGetterSites=7\ntransparencyWriteSites=5\nvisibleFocusSites=0\nrectListAlignmentSites=3\n").getBytes(StandardCharsets.UTF_8);
 
     @InputArtifact @PathSensitive(PathSensitivity.NONE)
     public abstract Provider<FileSystemLocation> getInputArtifact();
@@ -62,6 +62,9 @@ public abstract class ComposeSemanticsAarTransform implements TransformAction<Tr
         for (String target : List.of(ComposeTransparencyPatch.COORD, ComposeTransparencyPatch.NODE,
                 ComposeTransparencyPatch.OWNER, SORT))
             classes.put(target + ".class", ComposeTransparencyPatch.patch(required(classes, target + ".class"), target));
+        for (String target : List.of(ComposeRectListPatch.COORD, ComposeRectListPatch.ALIGNMENT_LINES,
+                ComposeRectListPatch.MEASURE_PASS))
+            classes.put(target + ".class", ComposeRectListPatch.patch(required(classes, target + ".class"), target));
         classes.put(SORT + ".class", patch(required(classes, SORT + ".class"), true));
         for (String name : new String[]{"LtrBoundsComparator", "RtlBoundsComparator"})
             classes.put(P + name + ".class", patch(required(classes, P + name + ".class"), false));
@@ -76,6 +79,7 @@ public abstract class ComposeSemanticsAarTransform implements TransformAction<Tr
             } catch (IOException e) { throw new GradleException("Cannot read helper", e); }
         }
         ComposeTransparencyPatch.verify(classes);
+        ComposeRectListPatch.verify(classes);
         ComposeTraversalFocusPatch.verify(classes);
         classes.put(MARKER, MARK); outer.put("classes.jar", zip(classes));
         byte[] result = zip(outer); assertPatched(result); return result;
@@ -84,6 +88,7 @@ public abstract class ComposeSemanticsAarTransform implements TransformAction<Tr
         Map<String, byte[]> classes = unzip(required(unzip(aar), "classes.jar"));
         if (!Arrays.equals(MARK, classes.get(MARKER))) throw new GradleException("Compose patch marker mismatch");
         ComposeTransparencyPatch.verify(classes);
+        ComposeRectListPatch.verify(classes);
         ComposeTraversalFocusPatch.verify(classes);
         for (String name : helperNames()) required(classes, name);
     }
@@ -97,6 +102,7 @@ public abstract class ComposeSemanticsAarTransform implements TransformAction<Tr
             } catch (IOException e) { throw new GradleException("Cannot verify helper", e); }
         }
         ComposeTransparencyPatch.verify(classes);
+        ComposeRectListPatch.verify(classes);
         ComposeTraversalFocusPatch.verify(classes);
         int calls = 0, bodies = 0, wrappers = 0, bridges = 0;
         for (String name : new String[]{SORT, P + "LtrBoundsComparator", P + "RtlBoundsComparator"}) {
