@@ -468,6 +468,10 @@ private fun MarkdownListItemRow(
     markerWidth: Dp,
     scope: MarkdownRenderScope,
 ) {
+    // 不用 alignByBaseline()：Compose 1.13.0-alpha01 在流式/动画子树上会在测量期触发
+    // AlignmentLines.recalculate → layoutChildren()，导致 RectManager 抛出
+    // "LayoutNode N not found in RectList"（上游 b/549552303）。序号/圆点已使用与正文相同的
+    // style.body 字号与行高，顶部自然对齐即可与首行基线重合。
     Row(Modifier.fillMaxWidth().markdownBlockDrawLayer(scope.style.tone == MarkdownTone.Answer)) {
         ListMarker(item = item, ordered = ordered, depth = depth, width = markerWidth, scope = scope)
         CompositionLocalProvider(LocalListDepth provides depth + 1) {
@@ -475,7 +479,7 @@ private fun MarkdownListItemRow(
                 blocks = item.blocks,
                 scope = scope,
                 compact = compact,
-                modifier = Modifier.weight(1f).alignByBaseline(),
+                modifier = Modifier.weight(1f),
             )
         }
     }
@@ -498,10 +502,24 @@ private fun RowScope.ListMarker(
     val markerModifier = visibility
         .padding(end = 8.dp)
         .widthIn(min = width)
+    val firstHeading = item.blocks.firstOrNull() as? MarkdownHeading
+    val headingTopOffset = if (firstHeading != null) {
+        val headingLineHeight = style.heading(firstHeading.level).lineHeight
+        val bodyLineHeight = style.body.lineHeight
+        if (headingLineHeight.isSp && bodyLineHeight.isSp) {
+            with(LocalDensity.current) {
+                ((headingLineHeight.toDp() - bodyLineHeight.toDp()) / 2f).coerceAtLeast(0.dp)
+            }
+        } else {
+            0.dp
+        }
+    } else {
+        0.dp
+    }
     when {
         item.checked != null -> {
             val lineHeight = with(LocalDensity.current) { style.body.lineHeight.toDp() }
-            Box(markerModifier.height(lineHeight), contentAlignment = Alignment.Center) {
+            Box(markerModifier.padding(top = headingTopOffset).height(lineHeight), contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = if (item.checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                     contentDescription = null,
@@ -515,14 +533,14 @@ private fun RowScope.ListMarker(
             style = style.body,
             color = style.markerColor,
             textAlign = TextAlign.End,
-            modifier = markerModifier.alignByBaseline(),
+            modifier = markerModifier.padding(top = headingTopOffset),
         )
         else -> Text(
             text = BULLETS[depth % BULLETS.size],
             style = style.body,
             color = style.markerColor,
             textAlign = TextAlign.Center,
-            modifier = markerModifier.alignByBaseline(),
+            modifier = markerModifier.padding(top = headingTopOffset),
         )
     }
 }
